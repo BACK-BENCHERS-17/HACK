@@ -1117,24 +1117,38 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
         # ── Buy Hack ───────────────────────────────────────────────────────────
         elif data == "user_buy_hack":
             await query.answer()
-            products = await db.get_active_products()
+            text = (
+                f"<blockquote><b>{ce('cart')} SELECT DEVICE TYPE {ce('sparkle')}</b></blockquote>\n\n"
+                f"<i>Please select your device configuration to view compatible hacks:</i>\n{get_line(12)}"
+            )
+            buttons = [
+                [InlineKeyboardButton(f"{ce_button('shield')} Root", callback_data="buy_cat_root", style="primary"),
+                 InlineKeyboardButton(f"{ce_button('mobile')} Non-Root", callback_data="buy_cat_nonroot", style="primary")],
+                [InlineKeyboardButton("Back", callback_data="user_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")]
+            ]
+            await safe_edit_text(update, context, text, InlineKeyboardMarkup(buttons))
+
+        elif data.startswith("buy_cat_"):
+            await query.answer()
+            cat = data.split("_")[2]
+            # Assumes product has a 'type' field: 'root', 'nonroot', or 'both'
+            products = await db.get_active_products_by_cat(cat)
             if not products:
                 await safe_edit_text(
                     update, context,
-                    f"<blockquote>{ce('fail')} No products available at the moment.</blockquote>",
-                    back_kb("user_main"),
+                    f"<blockquote>{ce('fail')} No products for <b>{cat.upper()}</b>.</blockquote>",
+                    back_kb("user_buy_hack"),
                 )
                 return
             text = (
-                f"<blockquote><b>{ce('cart')} SELECT A HACK {ce('sparkle')}</b></blockquote>\n\n"
-                f"<i>Browse our exclusive collection below:</i>\n{get_line(12)}"
+                f"<blockquote><b>{ce('cart')} {cat.upper()} PRODUCTS {ce('sparkle')}</b></blockquote>\n\n"
+                f"<i>Select a product to purchase:</i>\n{get_line(12)}"
             )
             buttons = [
                 [InlineKeyboardButton(p['name'], callback_data=f"buy_prod_{p['id']}", icon_custom_emoji_id=EMOJIS["game"][1], style="primary")]
                 for p in products
             ]
-            buttons.append([InlineKeyboardButton("Back", callback_data="user_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")])
-
+            buttons.append([InlineKeyboardButton("Back", callback_data="user_buy_hack", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")])
             await safe_edit_text(update, context, text, InlineKeyboardMarkup(buttons))
 
         elif data.startswith("buy_prod_"):
