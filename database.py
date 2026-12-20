@@ -326,6 +326,25 @@ class DatabaseManager:
     # ------------------------------------------------------------------
     # Products
     # ------------------------------------------------------------------
+    async def get_active_products_by_cat(self, cat: str) -> List[dict]:
+        def _op():
+            all_prods = self.db.products.find({"is_active": 1}).sort("name", ASCENDING)
+            result = []
+            for p in all_prods:
+                p_wrapped = self._wrap(p)
+                p_type = str(p_wrapped.get("type", "")).lower()
+                name_desc = (str(p_wrapped.get("name", "")) + " " + str(p_wrapped.get("description", ""))).lower()
+                if cat == "root":
+                    if p_type == "root" or "root" in name_desc:
+                        result.append(p_wrapped)
+                elif cat == "nonroot":
+                    if p_type in ("nonroot", "non-root", "both") or "non root" in name_desc or "non-root" in name_desc or "safe" in name_desc or p_type == "":
+                        result.append(p_wrapped)
+                else:
+                    result.append(p_wrapped)
+            return result
+        return await asyncio.to_thread(_op)
+
     async def get_active_products(self) -> List[dict]:
         return await asyncio.to_thread(lambda: self._wrap_many(self.db.products.find({"is_active": 1}).sort("name", ASCENDING)))
 

@@ -1122,9 +1122,12 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                 f"<i>Please select your device configuration to view compatible hacks:</i>\n{get_line(12)}"
             )
             buttons = [
-                [InlineKeyboardButton(f"{ce_button('shield')} Root", callback_data="buy_cat_root", style="primary"),
-                 InlineKeyboardButton(f"{ce_button('mobile')} Non-Root", callback_data="buy_cat_nonroot", style="primary")],
-                [InlineKeyboardButton("Back", callback_data="user_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")]
+                [InlineKeyboardButton(f"Root", callback_data="buy_cat_root", 
+                                      icon_custom_emoji_id=EMOJIS["shield"][1], style="primary"),
+                 InlineKeyboardButton(f"Non-Root", callback_data="buy_cat_nonroot", 
+                                      icon_custom_emoji_id=EMOJIS["mobile"][1], style="primary")],
+                [InlineKeyboardButton("Back", callback_data="user_main", 
+                                      icon_custom_emoji_id=EMOJIS["back"][1], style="danger")]
             ]
             await safe_edit_text(update, context, text, InlineKeyboardMarkup(buttons))
 
