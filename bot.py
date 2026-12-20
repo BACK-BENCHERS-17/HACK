@@ -2893,9 +2893,8 @@ async def receive_prod_desc(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def receive_custom_desc(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text_content = update.message.text.strip()
-    # Preserve exact formatting without forcing outer quote block wrapper if already formatted or wanted raw
-    desc = text_content
+    # Use text_html to preserve premium emojis and formatting
+    desc = update.message.text_html.strip()
     name = context.user_data.get("new_prod_name")
     await db.add_product(name, desc)
     await db.log_admin_action(update.effective_user.id, "Added Product", f"Name: {name}")
@@ -2971,7 +2970,8 @@ async def receive_edit_prod_desc(update: Update, context: ContextTypes.DEFAULT_T
             context.user_data.clear()
             return ConversationHandler.END
     else:
-        new_desc = update.message.text.strip()
+        # Use text_html to preserve premium emojis and formatting
+        new_desc = update.message.text_html.strip()
         await db.update_product_description(prod_id, new_desc)
         await db.log_admin_action(update.effective_user.id, "Edited Product Description", f"PID: {prod_id}")
         p = await db.get_product(prod_id)
