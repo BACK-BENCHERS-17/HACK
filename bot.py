@@ -21,6 +21,7 @@ import time
 import traceback
 import uuid
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import wraps
 from datetime import datetime, timedelta, timezone
@@ -810,9 +811,26 @@ async def _send_media_message(
         )
 
 
+_TRAILING_DIVIDER_RE = re.compile(
+    r"(?:\s*(?:<tg-emoji emoji-id=\"5370897861103854382\">.*?</tg-emoji>|[〰️━─_—–-])+)+\s*$",
+    re.DOTALL,
+)
+
+
+def _strip_trailing_dividers(text: str) -> str:
+    """Remove trailing decorative divider lines so cards never render double bars."""
+    raw = (text or "").strip()
+    while True:
+        cleaned = _TRAILING_DIVIDER_RE.sub("", raw).strip()
+        if cleaned == raw:
+            break
+        raw = cleaned
+    return raw
+
+
 def _format_product_desc_block(desc: str) -> str:
-    """Wrap long product descriptions in an expandable blockquote for clean UI."""
-    raw = (desc or "No description.").strip()
+    """Wrap long product descriptions in an expandable blockquote without double dividers."""
+    raw = _strip_trailing_dividers(desc or "No description.") or "No description."
     if "<blockquote" in raw.lower():
         return raw
     if _visible_html_len(raw) > 220 or raw.count("\n") >= 5:
@@ -864,15 +882,14 @@ def _build_product_card(prod: dict, plans: list, stock_map: dict, global_dl_link
     cat_badge = _category_label(prod.get("type"))
     total_stock = sum(int(stock_map.get(pl["id"], 0)) for pl in plans)
     prices = [int(pl["price"]) for pl in plans] if plans else []
-    price_tag = f"₹{min(prices)/100:.0f}+" if prices else "TBA"
+    price_part = f"  •  {ce('money')} <b>From:</b> <code>₹{min(prices)/100:.0f}+</code>" if prices else ""
     stock_badge = f"{ce('success')} {total_stock} Keys Ready" if total_stock > 0 else f"{ce('fail')} Out of Stock"
     preview_banner = f"{ce('warning')} <i>ADMIN PREVIEW MODE</i>\n\n" if is_preview else ""
 
     text = (
         f"{preview_banner}"
         f"<blockquote><b>{title_icon} {safe_prod_name}</b> {ce('sparkle')}\n"
-        f"{ce('shield')} <b>Type:</b> <code>{cat_badge}</code>  •  "
-        f"{ce('money')} <b>From:</b> <code>{price_tag}</code>\n"
+        f"{ce('shield')} <b>Type:</b> <code>{cat_badge}</code>{price_part}\n"
         f"{stock_badge}</blockquote>\n"
         f"{get_line(10)}\n"
         f"{_format_product_desc_block(prod.get('description', ''))}\n"
@@ -1127,12 +1144,10 @@ async def post_init(application: Application):
 # 4. PRESET PRODUCT DESCRIPTIONS
 # ==============================================================================
 def get_preset_desc(preset_id: str) -> str:
-    line = get_line(14)
     presets = {
         "1": (
-            f"<blockquote><b>{ce('shield')} SAFE INJECTOR [ MAIN ID SAFE ]</b></blockquote>\n\n"
             f"<i>An ultimate tool engineered for main accounts with multi-layer encryption.</i>\n\n"
-            f"<b>{ce('star')} Premium Features:</b>\n"
+            f"<b>{ce('sparkle')} Premium Features:</b>\n"
             f"<b>{ce('success')} 100% Anti-Ban &amp; Anti-Blacklist Bypass</b>\n"
             f"<b>{ce('success')} ESP Line, Box, Skeleton &amp; Distance</b>\n"
             f"<b>{ce('success')} Legit Smooth Aimbot &amp; Auto-Headshot</b>\n"
@@ -1141,12 +1156,11 @@ def get_preset_desc(preset_id: str) -> str:
             f"<b>{ce('rocket')} Non-Root / Root both supported</b>\n"
             f"<b>{ce('rocket')} Android 9 to 14 Compatible</b>\n"
             f"<b>{ce('rocket')} 3GB+ RAM Recommended</b>\n\n"
-            f"<i>Note: Play safe, do not get manual reports!</i>\n{line}"
+            f"<i>Note: Play safe, do not get manual reports!</i>"
         ),
         "2": (
-            f"<blockquote><b>{ce('fire')} BRUTAL MOD [ ROOT ONLY ]</b></blockquote>\n\n"
             f"<i>For aggressive players who want to dominate the lobby in seconds.</i>\n\n"
-            f"<b>{ce('star')} Brutal Features:</b>\n"
+            f"<b>{ce('sparkle')} Brutal Features:</b>\n"
             f"<b>{ce('success')} Deep Memory / Ptrace Injection</b>\n"
             f"<b>{ce('success')} Magic Bullet &amp; 360 Bullet Track</b>\n"
             f"<b>{ce('success')} Flash Speed, High Damage &amp; Fast Run</b>\n"
@@ -1154,36 +1168,33 @@ def get_preset_desc(preset_id: str) -> str:
             f"<b>{ce('warning')} Requirements &amp; Warnings:</b>\n"
             f"<b>{ce('fail')} NOT safe for Main IDs (Smurf Only)</b>\n"
             f"<b>{ce('success')} Requires Magisk Root &amp; Zygisk Hide</b>\n\n"
-            f"<i>Note: Long ban possible if overused!</i>\n{line}"
+            f"<i>Note: Long ban possible if overused!</i>"
         ),
         "3": (
-            f"<blockquote><b>{ce('apple')} iOS eSign &amp; Mod [ REVOKE FREE ]</b></blockquote>\n\n"
             f"<i>The ultimate iOS experience. Sideload our IPA directly without a computer.</i>\n\n"
-            f"<b>{ce('star')} iOS Features:</b>\n"
+            f"<b>{ce('sparkle')} iOS Features:</b>\n"
             f"<b>{ce('success')} Premium Revoke-Free Certificate</b>\n"
             f"<b>{ce('success')} Built-in ESP, Radar &amp; Triggerbot</b>\n"
             f"<b>{ce('success')} Silent Aim &amp; Hardware Spoofer</b>\n"
             f"<b>{ce('success')} No Jailbreak Required at all!</b>\n\n"
             f"<b>{ce('warning')} Requirements:</b>\n"
             f"<b>{ce('success')} Supports iOS 14.0 to Latest 17.x</b>\n"
-            f"<b>{ce('success')} DNS Anti-Revoke Profile Setup Needed</b>\n{line}"
+            f"<b>{ce('success')} DNS Anti-Revoke Profile Setup Needed</b>"
         ),
         "4": (
-            f"<blockquote><b>{ce('name_icon')} 8 LEVEL ID [ HIGH QUALITY ]</b></blockquote>\n\n"
             f"<i>High quality 8 level accounts ready for immediate use.</i>\n\n"
-            f"<b>{ce('star')} Account Details:</b>\n"
+            f"<b>{ce('sparkle')} Account Details:</b>\n"
             f"<b>{ce('success')} Level 8+ Guaranteed</b>\n"
             f"<b>{ce('success')} Clean History, No Bans</b>\n"
             f"<b>{ce('success')} Full Access Provided</b>\n"
             f"<b>{ce('success')} Usable for Smurf / Main</b>\n\n"
             f"<b>{ce('warning')} Notice:</b>\n"
             f"<b>{ce('rocket')} Change password immediately after purchase</b>\n"
-            f"<b>{ce('rocket')} Bind your own email/number</b>\n{line}"
+            f"<b>{ce('rocket')} Bind your own email/number</b>"
         ),
         "5": (
-            f"<blockquote><b>{ce('mobile')} DRIP CLIENT [ NON ROOT ]</b></blockquote>\n\n"
             f"<i>Direct APK install &amp; play. No injector, no root needed!</i>\n\n"
-            f"<b>{ce('star')} Features:</b>\n"
+            f"<b>{ce('sparkle')} Features:</b>\n"
             f"<b>{ce('success')} Easy Installation (APK format)</b>\n"
             f"<b>{ce('success')} ESP Line, Box, Skeleton &amp; Distance</b>\n"
             f"<b>{ce('success')} Legit Smooth Aimbot &amp; Auto-Headshot</b>\n"
@@ -1191,7 +1202,7 @@ def get_preset_desc(preset_id: str) -> str:
             f"<b>{ce('warning')} Warning &amp; Notice:</b>\n"
             f"<b>{ce('fail')} NOT 100% Anti-Ban.</b>\n"
             f"<b>{ce('rocket')} Play on secondary/smurf accounts only.</b>\n\n"
-            f"<i>Note: Play safe, avoid manual reports!</i>\n{line}"
+            f"<i>Note: Play safe, avoid manual reports!</i>"
         ),
     }
     return presets.get(preset_id, "No description.")
@@ -1410,8 +1421,12 @@ def user_access_required(func):
             update.effective_user.username,
             update.effective_user.first_name,
         )
-        user = await db.get_user(user_id)
-        if user.get("is_banned", 0):
+        if callable(getattr(db, "is_user_banned", None)):
+            is_banned = await db.is_user_banned(user_id)
+        else:
+            user = await db.get_user(user_id)
+            is_banned = bool(user.get("is_banned", 0))
+        if is_banned:
             await update.effective_message.reply_text(
                 f"<blockquote>{ce('poop')} <b>ACCOUNT BANNED</b>\nContact Admin to appeal.</blockquote>",
                 parse_mode=ParseMode.HTML,
@@ -1855,14 +1870,30 @@ async def notify_new_member(context: ContextTypes.DEFAULT_TYPE, user, member_cou
                 break
 
 
+_CACHED_BOT_USERNAME = None
+
+
+async def _get_bot_username(bot_client) -> str:
+    """Cache bot username so referral/inline responses never wait on get_me()."""
+    global _CACHED_BOT_USERNAME
+    if _CACHED_BOT_USERNAME:
+        return _CACHED_BOT_USERNAME
+    uname = getattr(bot_client, "username", None)
+    if uname:
+        _CACHED_BOT_USERNAME = uname
+        return uname
+    info = await bot_client.get_me()
+    _CACHED_BOT_USERNAME = info.username
+    return _CACHED_BOT_USERNAME
+
+
 async def _play_start_animation(bot_client, chat_id: int, *, is_new: bool = False):
-    """Stream a sleek native Telegram draft shimmer greeting using Bot API sendMessageDraft."""
+    """Stream a fast native Telegram draft shimmer greeting using sendMessageDraft."""
     draft_fn = getattr(bot_client, "send_message_draft", None)
     if not bot_client or not callable(draft_fn):
         return
     draft_id = (int(time.time() * 1000) ^ int(chat_id)) % 2_000_000_000 or 1
     frames = [
-        f"{ce('sparkle')} Hey,",
         f"{ce('sparkle')} Hey, Welcome to",
         f"{ce('sparkle')} Hey, Welcome to Hack Store",
     ]
@@ -1874,7 +1905,7 @@ async def _play_start_animation(bot_client, chat_id: int, *, is_new: bool = Fals
                 text=frame,
                 parse_mode=ParseMode.HTML,
             )
-            await asyncio.sleep(0.22 if i < len(frames) - 1 else 0.35)
+            await asyncio.sleep(0.08 if i < len(frames) - 1 else 0.12)
     except Exception as exc:
         logger.debug("send_message_draft shimmer skipped (%s).", type(exc).__name__)
 
@@ -2652,14 +2683,14 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
         elif data == "user_referral":
             await query.answer()
             user_data = await db.get_user(user_id)
-            bot_info = await context.bot.get_me()
-            ref_link = f"https://t.me/{bot_info.username}?start=ref_{user_id}"
+            bot_username = await _get_bot_username(context.bot)
+            ref_link = f"https://t.me/{bot_username}?start=ref_{user_id}"
             # Plain-text share message: Telegram share/url does NOT parse HTML
             # and automatically prepends `url`, so never include <tg-emoji> or duplicate the URL.
             share_msg = (
-                "🔥 Join Hack Store — Premium Panels & Instant Keys!\n"
-                "⚡ Instant delivery • Safe & Trusted • 24/7 Support\n"
-                "👇 Tap the link above to open the store:"
+                "\n🔥 Hack Store — Premium Panels & Instant Keys\n"
+                "⚡ Instant 24/7 Delivery • Safe & Trusted\n"
+                "🛡️ Root • Non-Root • iOS • PC"
             )
             share_url = f"https://t.me/share/url?url={quote(ref_link, safe='')}&text={quote(share_msg)}"
             text = (
@@ -5888,8 +5919,7 @@ async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE
     else:
         ref_id = str(user_id)
 
-    bot_info = await context.bot.get_me()
-    bot_username = bot_info.username
+    bot_username = await _get_bot_username(context.bot)
     ref_link = f"https://t.me/{bot_username}?start=ref_{ref_id}"
     card_text = (
         f"{ce('cart')} <b>—— HACK STORE ——</b> {ce('cart')}\n\n"
@@ -6169,7 +6199,9 @@ def run_bot(max_poll_retries: int = 6):
                         # Install a new loop for each application (Python 3.14
                         # does not create a current loop automatically).
                         with asyncio.Runner() as runner:
-                            runner.get_loop()
+                            loop = runner.get_loop()
+                            # Larger thread pool prevents MongoDB Atlas calls from stalling on 1-CPU hosts.
+                            loop.set_default_executor(ThreadPoolExecutor(max_workers=24))
                             main(polling_lease=lease)
                     finally:
                         # Release only after PTB and Runner have stopped all

@@ -184,6 +184,16 @@ class CustomEmojiDemoApkAndSetupVideoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(extras_row[1].text, "Download APK")
         self.assertEqual(extras_row[1].url, "https://t.me/my_apks/12")
 
+    def test_product_card_strips_trailing_duplicate_divider_and_hides_tba(self):
+        legacy_desc = f"<i>Awesome panel!</i>\n{bot.get_line(14)}"
+        prod = {"id": 11, "name": "Drip Client", "type": "nonroot", "description": legacy_desc}
+        text, _ = bot._build_product_card(prod, [], {}, "", "buy_cat_nonroot")
+        # Exactly 2 uniform dividers (top and bottom of description), NEVER double stacked
+        self.assertEqual(text.count(bot.get_line(10)), 2)
+        self.assertNotIn("From:</b> <code>TBA</code>", text)
+        self.assertNotIn(bot.get_line(14), bot.get_preset_desc("5"))
+        self.assertNotIn("DRIP CLIENT [ NON ROOT ]", bot.get_preset_desc("5"))
+
     async def test_first_start_sends_setup_video_before_welcome(self):
         call_order = []
         settings = {
@@ -507,6 +517,28 @@ class MediaExtractionAndDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await mgr.add_user(42, "u", "User")
         self.assertEqual(update_calls["count"] - before, 1)
 
+        # Ban cache skips redundant find_one calls and updates immediately on ban_user
+        class _BanUsersCol:
+            def __init__(self):
+                self.reads = 0
+                self.doc = {"_id": 42, "is_banned": 0}
+
+            def find_one(self, q, proj=None):
+                self.reads += 1
+                return self.doc
+
+            def update_one(self, q, u, upsert=False):
+                self.doc.update(u.get("$set", {}))
+
+        ban_col = _BanUsersCol()
+        mgr.db.users = ban_col
+        self.assertFalse(await mgr.is_user_banned(42))
+        self.assertFalse(await mgr.is_user_banned(42))
+        self.assertEqual(ban_col.reads, 1)
+        await mgr.ban_user(42, 1)
+        self.assertTrue(await mgr.is_user_banned(42))
+        self.assertEqual(ban_col.reads, 1)
+
     async def test_broadcast_runs_in_background_when_application_is_running(self):
         started = asyncio.Event()
         release = asyncio.Event()
@@ -582,7 +614,7 @@ class NewUserViewProfileAndBotApiTests(unittest.IsolatedAsyncioTestCase):
         fake_bot = types.SimpleNamespace(send_message_draft=AsyncMock(return_value=True))
         with patch.object(bot.asyncio, "sleep", new=AsyncMock()):
             await bot._play_start_animation(fake_bot, 42, is_new=True)
-        self.assertEqual(fake_bot.send_message_draft.await_count, 3)
+        self.assertEqual(fake_bot.send_message_draft.await_count, 2)
         final_text = fake_bot.send_message_draft.await_args_list[-1].kwargs["text"]
         self.assertIn("Hey, Welcome to Hack Store", final_text)
         self.assertNotIn("AI", final_text)
@@ -622,6 +654,7 @@ class NewUserViewProfileAndBotApiTests(unittest.IsolatedAsyncioTestCase):
         update = types.SimpleNamespace(callback_query=query, effective_user=types.SimpleNamespace(id=42, username="u", first_name="U"), effective_message=msg)
         ctx = types.SimpleNamespace(bot=fake_bot, user_data={})
         with patch.object(bot, "db", fake_db), patch.object(bot, "ADMIN_IDS", []), \
+                patch.object(bot, "_CACHED_BOT_USERNAME", None), \
                 patch.object(bot, "safe_edit_text", new_callable=AsyncMock) as edit:
             await bot.handle_user_callbacks(update, ctx)
         markup = edit.await_args.args[3]
@@ -634,7 +667,8 @@ class NewUserViewProfileAndBotApiTests(unittest.IsolatedAsyncioTestCase):
 
         # Inline query handler replies with clean card + Open Store button
         iq = types.SimpleNamespace(query="ref_42", from_user=types.SimpleNamespace(id=42), answer=AsyncMock())
-        await bot.handle_inline_query(types.SimpleNamespace(inline_query=iq), ctx)
+        with patch.object(bot, "_CACHED_BOT_USERNAME", "TEST_SHOP_BOT"):
+            await bot.handle_inline_query(types.SimpleNamespace(inline_query=iq), ctx)
         results = iq.answer.await_args.args[0]
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].reply_markup.inline_keyboard[0][0].text, "Open Store")

@@ -27,6 +27,7 @@ class DatabaseManager:
 
     SETTINGS_CACHE_TTL = 30.0
     USER_SEEN_TTL = 60.0
+    BAN_CACHE_TTL = 30.0
 
     def __init__(self):
         self.client = MongoClient(
@@ -40,6 +41,7 @@ class DatabaseManager:
         self.db = self.client[MONGO_DB_NAME]
         self._settings_cache: Dict[str, Tuple[float, Any]] = {}
         self._user_seen_at: Dict[int, float] = {}
+        self._ban_cache: Dict[int, Tuple[float, bool]] = {}
         self._init_indexes()
 
     # ------------------------------------------------------------------
@@ -69,6 +71,7 @@ class DatabaseManager:
             ("users.total_spent", lambda: self.db.users.create_index("total_spent")),
             ("users.user_id", lambda: self.db.users.create_index("user_id")),
             ("users.last_broadcast_status", lambda: self.db.users.create_index("last_broadcast_status")),
+            ("products.type/is_active", lambda: self.db.products.create_index([("is_active", ASCENDING), ("type", ASCENDING)])),
             ("plans.product_id", lambda: self.db.plans.create_index("product_id")),
             ("keys.plan_id/is_sold", lambda: self.db.keys.create_index([("plan_id", ASCENDING), ("is_sold", ASCENDING)])),
             ("purchases.user_id", lambda: self.db.purchases.create_index("user_id")),
@@ -112,6 +115,8 @@ class DatabaseManager:
             self._settings_cache = {}
         if not hasattr(self, "_user_seen_at"):
             self._user_seen_at = {}
+        if not hasattr(self, "_ban_cache"):
+            self._ban_cache = {}
 
     async def seed_default_settings(self, defaults: Dict[str, Any]):
         self._ensure_caches()
@@ -229,9 +234,27 @@ class DatabaseManager:
         await asyncio.to_thread(self.db.users.update_one,
                                 {"_id": user_id}, {"$inc": {"balance": amount}})
 
+    async def is_user_banned(self, user_id: int) -> bool:
+        """Fast cached ban check for the per-click access guard."""
+        self._ensure_caches()
+        now = time.monotonic()
+        cached = self._ban_cache.get(user_id)
+        if cached is not None and (now - cached[0]) < self.BAN_CACHE_TTL:
+            return cached[1]
+        def _op():
+            doc = self.db.users.find_one({"_id": user_id}, {"is_banned": 1})
+            return bool(doc and doc.get("is_banned", 0))
+        banned = await asyncio.to_thread(_op)
+        if len(self._ban_cache) > 50000:
+            self._ban_cache.clear()
+        self._ban_cache[user_id] = (now, banned)
+        return banned
+
     async def ban_user(self, user_id: int, state: int):
+        self._ensure_caches()
         await asyncio.to_thread(self.db.users.update_one,
                                 {"_id": user_id}, {"$set": {"is_banned": int(state)}})
+        self._ban_cache[user_id] = (time.monotonic(), bool(int(state)))
 
     async def verify_user(self, user_id: int):
         await asyncio.to_thread(self.db.users.update_one,
