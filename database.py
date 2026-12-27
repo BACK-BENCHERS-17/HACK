@@ -326,23 +326,28 @@ class DatabaseManager:
     # ------------------------------------------------------------------
     # Products
     # ------------------------------------------------------------------
+    @staticmethod
+    def _normalize_product_type(p_type: Optional[str]) -> str:
+        raw = str(p_type or "").strip().lower().replace("-", "").replace("_", "").replace(" ", "")
+        if raw == "root":
+            return "root"
+        if raw == "nonroot":
+            return "nonroot"
+        if raw in ("ios", "iphone", "ipad", "apple"):
+            return "ios"
+        if raw in ("pc", "windows", "desktop", "emulator"):
+            return "pc"
+        return "both"
+
     async def get_active_products_by_cat(self, cat: str) -> List[dict]:
         def _op():
-            all_prods = self.db.products.find({"is_active": 1}).sort("name", ASCENDING)
-            result = []
-            for p in all_prods:
-                p_wrapped = self._wrap(p)
-                p_type = str(p_wrapped.get("type", "")).lower()
-                name_desc = (str(p_wrapped.get("name", "")) + " " + str(p_wrapped.get("description", ""))).lower()
-                if cat == "root":
-                    if p_type == "root" or "root" in name_desc:
-                        result.append(p_wrapped)
-                elif cat == "nonroot":
-                    if p_type in ("nonroot", "non-root", "both") or "non root" in name_desc or "non-root" in name_desc or "safe" in name_desc or p_type == "":
-                        result.append(p_wrapped)
-                else:
-                    result.append(p_wrapped)
-            return result
+            # Strictly isolate products per category: 'root', 'nonroot', 'ios', 'pc'.
+            # Only products explicitly set to 'both' appear in all categories.
+            query: Dict[str, Any] = {"is_active": 1}
+            norm_cat = self._normalize_product_type(cat)
+            if norm_cat in ("root", "nonroot", "ios", "pc"):
+                query["type"] = {"$in": [norm_cat, "both"]}
+            return self._wrap_many(self.db.products.find(query).sort("name", ASCENDING))
         return await asyncio.to_thread(_op)
 
     async def get_active_products(self) -> List[dict]:
@@ -354,16 +359,64 @@ class DatabaseManager:
     async def get_product(self, prod_id: int) -> dict:
         return await asyncio.to_thread(lambda: self._wrap(self.db.products.find_one({"_id": int(prod_id)})))
 
-    async def add_product(self, name: str, desc: str) -> int:
+    async def add_product(self, name: str, desc: str, p_type: str = "root") -> int:
         _id = await self._next_id("products")
+        norm_type = self._normalize_product_type(p_type)
         def _op():
             try:
                 self.db.products.insert_one({
                     "_id": _id, "name": name, "description": desc,
-                    "is_active": 1, "image_url": None, "download_link": "Link not set",
+                    "type": norm_type,
+                    "is_active": 1, "image_url": None, "media_url": None, "media_type": None,
+                    "demo_url": None, "demo_type": None,
+                    "emoji_id": None, "emoji_fallback": None,
+                    "download_link": None,
                 })
             except DuplicateKeyError: pass
             return _id
+        return await asyncio.to_thread(_op)
+
+    async def update_product_category(self, prod_id: int, p_type: str):
+        norm_type = self._normalize_product_type(p_type)
+        await asyncio.to_thread(self.db.products.update_one, {"_id": int(prod_id)}, {"$set": {"type": norm_type}})
+
+    async def update_product_media(self, prod_id: int, media_url: Optional[str], media_type: Optional[str]):
+        update_doc: Dict[str, Any] = {"media_url": media_url, "media_type": media_type}
+        if not media_url:
+            update_doc["image_url"] = None
+        await asyncio.to_thread(self.db.products.update_one, {"_id": int(prod_id)}, {"$set": update_doc})
+
+    async def update_product_demo(self, prod_id: int, demo_url: Optional[str], demo_type: Optional[str]):
+        await asyncio.to_thread(
+            self.db.products.update_one,
+            {"_id": int(prod_id)},
+            {"$set": {"demo_url": demo_url, "demo_type": demo_type}},
+        )
+
+    async def update_product_emoji(self, prod_id: int, emoji_id: Optional[str], emoji_fallback: Optional[str] = None):
+        await asyncio.to_thread(
+            self.db.products.update_one,
+            {"_id": int(prod_id)},
+            {"$set": {"emoji_id": emoji_id, "emoji_fallback": emoji_fallback}},
+        )
+
+    async def update_product_download_link(self, prod_id: int, download_link: Optional[str]):
+        await asyncio.to_thread(
+            self.db.products.update_one,
+            {"_id": int(prod_id)},
+            {"$set": {"download_link": download_link}},
+        )
+
+    async def get_buyer_user_ids(self) -> List[int]:
+        def _op():
+            users = self.db.users.find({"total_spent": {"$gt": 0}}, {"_id": 1, "user_id": 1})
+            return list(dict.fromkeys(u.get("user_id") or u["_id"] for u in users))
+        return await asyncio.to_thread(_op)
+
+    async def get_failed_broadcast_user_ids(self) -> List[int]:
+        def _op():
+            users = self.db.users.find({"last_broadcast_status": "FAILED"}, {"_id": 1, "user_id": 1})
+            return list(dict.fromkeys(u.get("user_id") or u["_id"] for u in users))
         return await asyncio.to_thread(_op)
 
     async def toggle_product(self, prod_id: int):
