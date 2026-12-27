@@ -292,6 +292,76 @@ class MediaExtractionAndDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot._extract_media_from_message(url_gif), ("https://cdn.example.com/loop.gif", "animation"))
         url_img = types.SimpleNamespace(photo=None, video=None, animation=None, document=None, text="https://cdn.example.com/banner.png")
         self.assertEqual(bot._extract_media_from_message(url_img), ("https://cdn.example.com/banner.png", "photo"))
+        tme_link = types.SimpleNamespace(photo=None, video=None, animation=None, document=None, text="Check https://t.me/mychannel/123")
+        self.assertEqual(bot._extract_media_from_message(tme_link), ("https://t.me/mychannel/123", "link"))
+        yt_link = types.SimpleNamespace(photo=None, video=None, animation=None, document=None, text="https://youtu.be/abc123")
+        self.assertEqual(bot._extract_media_from_message(yt_link), ("https://youtu.be/abc123", "link"))
+
+    async def test_link_media_uses_invisible_large_preview_above_quote(self):
+        fake_bot = types.SimpleNamespace(send_message=AsyncMock())
+        await bot._send_media_message(
+            fake_bot, 42, "<blockquote><b>HACK STORE</b></blockquote>", None,
+            media_url="https://t.me/demo_channel/7", media_type="link",
+        )
+        fake_bot.send_message.assert_awaited_once()
+        kw = fake_bot.send_message.await_args.kwargs
+        self.assertTrue(kw["text"].startswith('<a href="https://t.me/demo_channel/7">\u200b</a>'))
+        self.assertTrue(kw["link_preview_options"].prefer_large_media)
+        self.assertTrue(kw["link_preview_options"].show_above_text)
+        self.assertFalse(kw["link_preview_options"].is_disabled)
+
+    async def test_failed_http_photo_falls_back_to_invisible_link_preview(self):
+        fake_bot = types.SimpleNamespace(
+            send_photo=AsyncMock(side_effect=BadRequest("wrong type of the web page content")),
+            send_message=AsyncMock(),
+        )
+        await bot._send_media_message(
+            fake_bot, 42, "<b>Panel</b>", None,
+            media_url="https://example.com/page.png", media_type="photo",
+        )
+        fake_bot.send_photo.assert_awaited_once()
+        fake_bot.send_message.assert_awaited_once()
+        kw = fake_bot.send_message.await_args.kwargs
+        self.assertTrue(kw["link_preview_options"].show_above_text)
+        self.assertTrue(kw["link_preview_options"].prefer_large_media)
+
+    async def test_maintenance_requires_confirmation_and_shows_live_status(self):
+        state = {"maintenance_mode": "0"}
+        fake_db = types.SimpleNamespace(
+            get_setting=AsyncMock(side_effect=lambda k, d="0": state.get(k, d)),
+            set_setting=AsyncMock(side_effect=lambda k, v: state.__setitem__(k, v)),
+            log_admin_action=AsyncMock(),
+        )
+        # Button shows OFF when off, ON (danger) when on
+        with patch.object(bot, "db", fake_db), patch.object(bot, "ADMIN_IDS", [1]):
+            kb_off = await bot.admin_menu_kb(1)
+            maint_btn_off = [b for row in kb_off.inline_keyboard for b in row if b.callback_data == "adm_maintenance"][0]
+            self.assertEqual(maint_btn_off.text, "Maintenance: OFF")
+            self.assertEqual(maint_btn_off.style, "success")
+
+            # Opening Maintenance panel must NOT toggle immediately
+            q1 = types.SimpleNamespace(data="adm_maintenance", answer=AsyncMock(), from_user=types.SimpleNamespace(id=1, username="owner"))
+            u1 = types.SimpleNamespace(callback_query=q1, effective_user=types.SimpleNamespace(id=1), effective_message=types.SimpleNamespace(reply_text=AsyncMock()))
+            with patch.object(bot, "safe_edit_text", new_callable=AsyncMock) as edit:
+                await bot.handle_admin_callbacks(u1, types.SimpleNamespace())
+            self.assertEqual(state["maintenance_mode"], "0")
+            self.assertIn("Turn ON Maintenance", str(edit.await_args.args[3].inline_keyboard))
+
+            # Explicit confirm turns ON maintenance and notifies admins
+            q2 = types.SimpleNamespace(data="adm_maint_set_1", answer=AsyncMock(), from_user=types.SimpleNamespace(id=1, username="owner"))
+            u2 = types.SimpleNamespace(callback_query=q2, effective_user=types.SimpleNamespace(id=1), effective_message=types.SimpleNamespace(reply_text=AsyncMock()))
+            with patch.object(bot, "safe_edit_text", new_callable=AsyncMock), \
+                    patch.object(bot, "notify_admins", new_callable=AsyncMock) as notify:
+                await bot.handle_admin_callbacks(u2, types.SimpleNamespace())
+            self.assertEqual(state["maintenance_mode"], "1")
+            notify.assert_awaited_once()
+
+            kb_on = await bot.admin_menu_kb(1)
+            maint_btn_on = [b for row in kb_on.inline_keyboard for b in row if b.callback_data == "adm_maintenance"][0]
+            self.assertEqual(maint_btn_on.text, "Maintenance: ON")
+            self.assertEqual(maint_btn_on.style, "danger")
+            self.assertIn("MAINTENANCE ON", await bot._admin_header_text())
+            self.assertIn("tg-emoji", bot.get_line(10))
 
     async def test_admin_can_update_start_media_video_and_non_admin_blocked(self):
         fake_db = types.SimpleNamespace(set_setting=AsyncMock(), log_admin_action=AsyncMock())
@@ -448,7 +518,41 @@ class NewUserViewProfileAndBotApiTests(unittest.IsolatedAsyncioTestCase):
         markup = fake_bot.send_message.await_args.kwargs["reply_markup"]
         self.assertEqual(markup.inline_keyboard[0][0].url, "https://t.me/ravi_dev")
         self.assertEqual(markup.inline_keyboard[1][0].callback_data, "adm_uinfo_77")
-        self.assertIsInstance(markup.inline_keyboard[1][1].copy_text, CopyTextButton)
+        copy_btn = markup.inline_keyboard[1][1]
+        self.assertIsInstance(copy_btn.copy_text, CopyTextButton)
+        # Copy buttons must NOT carry a premium custom emoji icon
+        self.assertIsNone(copy_btn.icon_custom_emoji_id)
+
+    async def test_start_animation_streams_frames_and_has_no_ai_wording(self):
+        loader = types.SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
+        fake_bot = types.SimpleNamespace(
+            send_chat_action=AsyncMock(),
+            send_message=AsyncMock(return_value=loader),
+        )
+        with patch.object(bot.asyncio, "sleep", new=AsyncMock()):
+            await bot._play_start_animation(fake_bot, 42, is_new=True)
+        fake_bot.send_chat_action.assert_awaited_once()
+        fake_bot.send_message.assert_awaited_once()
+        self.assertEqual(loader.edit_text.await_count, 2)
+        loader.delete.assert_awaited_once()
+        self.assertNotIn("AI", fake_bot.send_message.await_args.kwargs["text"])
+        welcome = bot._welcome_text(150.0, first_name="Ravi", user_id=8063392786)
+        self.assertIn("Welcome, Ravi", welcome)
+        self.assertIn("User ID:</b> <code>8063392786</code>", welcome)
+        self.assertIn("STORE HIGHLIGHTS", welcome)
+        self.assertIn("Tap Shop Now to Start!", welcome)
+        self.assertNotIn("AI", welcome)
+        kb = bot.main_menu_kb().inline_keyboard
+        self.assertEqual(kb[0][0].text, "Shop Now")
+        self.assertEqual(kb[0][0].style, "primary")
+        self.assertEqual(kb[2][0].style, "success")
+        self.assertEqual(kb[4][0].style, "danger")
+
+    def test_no_copy_button_uses_premium_custom_emoji(self):
+        import re
+        src = inspect.getsource(bot)
+        for m in re.finditer(r"InlineKeyboardButton\([^)]*copy_text=[^)]*\)", src, flags=re.DOTALL):
+            self.assertNotIn("icon_custom_emoji_id", m.group(0), f"Found custom emoji on copy button: {m.group(0)}")
 
     async def test_new_member_alert_falls_back_on_privacy_restricted_url(self):
         photos = types.SimpleNamespace(total_count=0, photos=[])

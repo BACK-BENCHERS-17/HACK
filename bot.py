@@ -445,8 +445,8 @@ def ce_button(name: str) -> str:
     return "✨"
 
 
-def get_line(n: int = 12) -> str:
-    return "─" * min(max(int(n), 8), 22)
+def get_line(n: int = 10) -> str:
+    return ce("line") * min(max(int(n), 6), 14)
 
 
 # Standard Telegram Bot API message effects (supported in private chats)
@@ -455,9 +455,12 @@ EFFECT_FIRE = "5104841245755180586"       # 🔥
 EFFECT_HEART = "5044134455711629726"      # ❤️
 EFFECT_THUMBS_UP = "5107584321108051014"  # 👍
 
-VALID_MEDIA_TYPES = ("photo", "video", "animation")
+VALID_FILE_MEDIA_TYPES = ("photo", "video", "animation")
+VALID_MEDIA_TYPES = ("photo", "video", "animation", "link")
 VALID_PRODUCT_TYPES = ("root", "nonroot", "ios", "pc", "both")
 TELEGRAM_CAPTION_LIMIT = 1024
+INVISIBLE_LINK_CHAR = "\u200b"  # Zero-width space for invisible preview links
+_URL_REGEX = re.compile(r"https?://[^\s<>'\"`]+", re.IGNORECASE)
 
 CATEGORY_META = {
     "root": {"label": "Root Only", "short": "ROOT", "btn": "Root", "emoji": "shield"},
@@ -593,6 +596,7 @@ def _media_label(media_url, media_type) -> str:
         "photo": "Image (Photo)",
         "video": "Video",
         "animation": "Animation (GIF)",
+        "link": "Rich Preview Link",
     }.get(str(media_type).strip().lower(), "Set")
 
 
@@ -601,6 +605,29 @@ def _visible_html_len(text: str) -> int:
     if not text:
         return 0
     return len(html.unescape(re.sub(r"<[^>]+>", "", text)))
+
+
+def _extract_first_url(raw_text: str):
+    if not raw_text:
+        return None
+    match = _URL_REGEX.search(str(raw_text))
+    if not match:
+        return None
+    url = match.group(0).rstrip(".,);]")
+    return url if _is_valid_http_url(url) else None
+
+
+def _classify_url_media_type(url: str) -> str:
+    lower_path = url.split("?", 1)[0].split("#", 1)[0].lower()
+    if lower_path.endswith(".gif"):
+        return "animation"
+    if lower_path.endswith((".mp4", ".mov", ".webm", ".m4v")):
+        return "video"
+    if lower_path.endswith((".png", ".jpg", ".jpeg", ".webp")):
+        return "photo"
+    # Non-direct URLs (t.me posts, YouTube, Drive, ImgBB pages, etc.) render
+    # best as Telegram Bot API invisible large link previews above the quote.
+    return "link"
 
 
 def _extract_media_from_message(msg):
@@ -622,19 +649,41 @@ def _extract_media_from_message(msg):
             return doc.file_id, "video"
         if mime.startswith("image/"):
             return doc.file_id, "photo"
-    text = (getattr(msg, "text", None) or "").strip()
-    if text.startswith(("https://", "http://")) and " " not in text:
-        lower_path = text.split("?", 1)[0].split("#", 1)[0].lower()
-        if lower_path.endswith(".gif"):
-            return text, "animation"
-        if lower_path.endswith((".mp4", ".mov", ".webm", ".m4v")):
-            return text, "video"
-        return text, "photo"
+    raw_text = (getattr(msg, "text", None) or getattr(msg, "caption", None) or "").strip()
+    url = _extract_first_url(raw_text)
+    if url:
+        return url, _classify_url_media_type(url)
     return None, None
 
 
 def _is_effect_error(exc: Exception) -> bool:
     return "effect" in str(exc).lower()
+
+
+async def _send_invisible_link_preview(
+    bot_client, chat_id, url: str, text: str, reply_markup=None,
+    *, message_effect_id=None, **kwargs,
+):
+    """Render an invisible URL whose large preview appears ABOVE the rich quote."""
+    safe_url = html.escape(str(url).strip(), quote=True)
+    # Zero-width space anchor hides the raw URL while triggering Telegram's preview card.
+    invisible_prefix = f'<a href="{safe_url}">{INVISIBLE_LINK_CHAR}</a>'
+    body = f"{invisible_prefix}{text}"
+    preview_opts = LinkPreviewOptions(
+        url=str(url).strip(),
+        is_disabled=False,
+        prefer_large_media=True,
+        show_above_text=True,
+    )
+    return await _send_text_with_optional_effect(
+        bot_client,
+        chat_id,
+        body,
+        reply_markup,
+        message_effect_id=message_effect_id,
+        link_preview_options=preview_opts,
+        **kwargs,
+    )
 
 
 async def _send_text_with_optional_effect(
@@ -663,7 +712,7 @@ async def _send_media_message(
     *, media_url=None, media_type=None, header_text=None,
     message_effect_id=None, link_preview_options=None, **kwargs,
 ):
-    """Send photo/video/animation with rich HTML caption, falling back safely."""
+    """Send photo/video/animation or invisible large link preview above the rich quote."""
     if not _is_valid_media(media_url, media_type):
         return await _send_text_with_optional_effect(
             bot_client, chat_id, text, reply_markup,
@@ -673,6 +722,23 @@ async def _send_media_message(
 
     m_type = str(media_type).strip().lower()
     m_url = str(media_url).strip()
+
+    # Non-direct URLs (t.me, YouTube, Drive, web pages, etc.) use an invisible
+    # top preview card right above the formatted quote!
+    if m_type == "link":
+        try:
+            return await _send_invisible_link_preview(
+                bot_client, chat_id, m_url, text, reply_markup,
+                message_effect_id=message_effect_id, **kwargs,
+            )
+        except Exception as exc:
+            logger.warning("Failed to send link preview (%s); falling back to text.", type(exc).__name__)
+            return await _send_text_with_optional_effect(
+                bot_client, chat_id, text, reply_markup,
+                message_effect_id=message_effect_id,
+                link_preview_options=link_preview_options, **kwargs,
+            )
+
     fits_caption = _visible_html_len(text) <= TELEGRAM_CAPTION_LIMIT
 
     async def _dispatch(caption, markup, effect_id):
@@ -706,7 +772,16 @@ async def _send_media_message(
                 link_preview_options=link_preview_options, **kwargs,
             )
     except Exception as exc:
-        logger.warning("Failed to send %s media (%s); falling back to text.", m_type, type(exc).__name__)
+        logger.warning("Failed to send %s media (%s); trying fallback.", m_type, type(exc).__name__)
+        # If the failed media was an HTTP URL, render it as an invisible top preview!
+        if _is_valid_http_url(m_url):
+            try:
+                return await _send_invisible_link_preview(
+                    bot_client, chat_id, m_url, text, reply_markup,
+                    message_effect_id=message_effect_id, **kwargs,
+                )
+            except Exception as link_exc:
+                logger.warning("Link preview fallback also failed (%s).", type(link_exc).__name__)
         return await _send_text_with_optional_effect(
             bot_client, chat_id, text, reply_markup,
             message_effect_id=message_effect_id,
@@ -747,7 +822,6 @@ def _build_new_member_kb(user_id: int, username=None, include_profile_url: bool 
         InlineKeyboardButton(
             "Copy ID",
             copy_text=CopyTextButton(text=str(user_id)),
-            icon_custom_emoji_id=EMOJIS["memo"][1],
         ),
     ])
     return InlineKeyboardMarkup(buttons)
@@ -775,14 +849,16 @@ def _build_product_card(prod: dict, plans: list, stock_map: dict, global_dl_link
 
     text = (
         f"{preview_banner}"
-        f"<blockquote><b>{title_icon} {safe_prod_name}</b>\n"
+        f"<blockquote><b>{title_icon} {safe_prod_name}</b> {ce('sparkle')}\n"
         f"{ce('shield')} <b>Type:</b> <code>{cat_badge}</code>  •  "
         f"{ce('money')} <b>From:</b> <code>{price_tag}</code>\n"
-        f"{stock_badge}</blockquote>\n\n"
-        f"{_format_product_desc_block(prod.get('description', ''))}\n\n"
+        f"{stock_badge}</blockquote>\n"
+        f"{get_line(10)}\n"
+        f"{_format_product_desc_block(prod.get('description', ''))}\n"
+        f"{get_line(10)}\n"
     )
     if plans:
-        text += f"<b>{ce('time')} Select a plan to buy instantly:</b>"
+        text += f"{ce('down')} <b>Select a plan to buy instantly:</b>"
     else:
         text += f"<i>{ce('warning')} No plans added yet for this panel.</i>"
 
@@ -812,7 +888,7 @@ def _build_product_card(prod: dict, plans: list, stock_map: dict, global_dl_link
     extras = []
     if has_demo:
         if demo_type == "link":
-            extras.append(InlineKeyboardButton("Watch Demo", url=str(demo_url).strip(), icon_custom_emoji_id=EMOJIS["rocket"][1], style="primary"))
+            extras.append(InlineKeyboardButton("Watch Demo", callback_data=f"prod_demo_{p_id}", icon_custom_emoji_id=EMOJIS["rocket"][1], style="primary"))
         else:
             extras.append(InlineKeyboardButton("Watch Demo", callback_data=f"prod_demo_{p_id}", icon_custom_emoji_id=EMOJIS["rocket"][1], style="primary"))
     if apk_url:
@@ -845,14 +921,16 @@ def _admin_product_view(p: dict):
     name_safe = html.escape(str(p.get("name", "Product")))
     status_line = f"{ce('success')} Active" if p.get("is_active", 1) else f"{ce('fail')} Hidden"
     text = (
-        f"<blockquote><b>{ce('edit')} PANEL MANAGER</b></blockquote>\n\n"
+        f"<blockquote><b>{ce('edit')} PANEL MANAGER {ce('sparkle')}</b></blockquote>\n"
+        f"{get_line(10)}\n"
         f"<b>{ce('bag')} Name:</b> <b>{name_safe}</b>\n"
         f"<b>{ce('shield')} Category:</b> <code>{cat_label}</code>\n"
         f"<b>{ce('sparkle')} Button Emoji:</b> {_prod_emoji_preview(p)}\n"
         f"<b>{ce('game')} Panel Media:</b> <code>{media_label}</code>\n"
         f"<b>{ce('rocket')} Demo Video:</b> <code>{demo_label}</code>\n"
         f"<b>{ce('disk')} APK Link:</b> <code>{apk_label}</code>\n"
-        f"<b>{ce('stats')} Status:</b> {status_line}\n\n"
+        f"<b>{ce('stats')} Status:</b> {status_line}\n"
+        f"{get_line(10)}\n"
         f"{_format_product_desc_block(p.get('description', ''))}"
     )
     buttons = [
@@ -1178,7 +1256,7 @@ async def _send_razorpay_qr(context, *, user_id, amount_paise, plan_id, order_ty
         )
         buttons = [
             [InlineKeyboardButton("I'VE PAID", callback_data=f"verify_pay_{order_id}", icon_custom_emoji_id=EMOJIS["success"][1], style="success")],
-            [InlineKeyboardButton("Copy Order ID", copy_text=CopyTextButton(text=order_id), icon_custom_emoji_id=EMOJIS["memo"][1])],
+            [InlineKeyboardButton("Copy Order ID", copy_text=CopyTextButton(text=order_id))],
             [InlineKeyboardButton("Generate New QR", callback_data=f"gen_qr_{plan_id}", icon_custom_emoji_id=EMOJIS["refresh"][1], style="primary")],
             [InlineKeyboardButton("Cancel", callback_data=f"buy_plan_{plan_id}", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")],
         ]
@@ -1361,14 +1439,27 @@ def payment_admin_required(func):
     return wrapper
 
 
-def _welcome_text(bal: float) -> str:
+def _welcome_text(bal: float, first_name: str = None, user_id: int = None) -> str:
+    safe_name = html.escape(str(first_name or "Member").strip() or "Member")
+    bar = get_line(10)
+    id_line = f"{ce('user')} <b>User ID:</b> <code>{user_id}</code>\n" if user_id else ""
     return (
-        f"<blockquote><b>{ce('store')} HACK STORE</b>  •  <i>Instant Digital Panels</i></blockquote>\n\n"
-        f"{ce('success')} Instant Key Delivery\n"
-        f"{ce('card')} Auto UPI &amp; Razorpay Checkout\n"
-        f"{ce('shield')} Root  •  Non-Root  •  iOS  •  PC\n\n"
-        f"<blockquote>{ce('money')} <b>Wallet Balance:</b> <code>₹{bal:.2f}</code></blockquote>\n"
-        f"<i>Choose an option below to get started:</i>"
+        f"{ce('cart')} <b>—— HACK STORE ——</b> {ce('cart')}\n\n"
+        f"{ce('sparkle')} <b>Welcome, {safe_name}</b> {ce('dove')}\n\n"
+        f"{ce('star')} <b>— STORE HIGHLIGHTS —</b> {ce('star')}\n\n"
+        f"<blockquote>"
+        f"{ce('fire')} Premium Panel Keys\n"
+        f"{ce('rocket')} Instant Delivery 24/7\n"
+        f"{ce('shield')} 100% Secure Payment\n"
+        f"{ce('money')} Best Prices Guaranteed\n"
+        f"{ce('success')} Safe And Trusted\n"
+        f"{ce('contact')} Professional Support"
+        f"</blockquote>\n"
+        f"{bar}\n"
+        f"{id_line}"
+        f"{ce('money')} <b>Wallet Balance:</b> <code>₹{bal:.2f}</code>\n"
+        f"{bar}\n"
+        f"{ce('store')} <b>Tap Shop Now to Start!</b> {ce('down')}"
     )
 
 
@@ -1397,15 +1488,15 @@ def _get_keypad_kb(current_val: str):
 
 def main_menu_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("BUY PANEL", callback_data="user_buy_hack", icon_custom_emoji_id=EMOJIS["cart"][1], style="success")],
-        [InlineKeyboardButton("ADD FUNDS", callback_data="user_add_funds", icon_custom_emoji_id=EMOJIS["money"][1], style="primary"),
-         InlineKeyboardButton("MY KEYS", callback_data="user_my_keys_0", icon_custom_emoji_id=EMOJIS["key"][1], style="primary")],
-        [InlineKeyboardButton("LIVE STOCK", callback_data="user_stock", icon_custom_emoji_id=EMOJIS["stock"][1], style="primary"),
-         InlineKeyboardButton("DOWNLOADS", callback_data="user_downloads", icon_custom_emoji_id=EMOJIS["disk"][1], style="primary")],
-        [InlineKeyboardButton("SETUP GUIDE", callback_data="user_how_to", icon_custom_emoji_id=EMOJIS["rocket"][1], style="primary"),
-         InlineKeyboardButton("PROFILE", callback_data="user_profile", icon_custom_emoji_id=EMOJIS["user"][1], style="primary")],
-        [InlineKeyboardButton("SUPPORT", callback_data="user_contact", icon_custom_emoji_id=EMOJIS["contact"][1], style="primary"),
-         InlineKeyboardButton("REFERRAL", callback_data="user_referral", icon_custom_emoji_id=EMOJIS["gift"][1], style="primary")],
+        [InlineKeyboardButton("Shop Now", callback_data="user_buy_hack", icon_custom_emoji_id=EMOJIS["cart"][1], style="primary")],
+        [InlineKeyboardButton("My Profile", callback_data="user_profile", icon_custom_emoji_id=EMOJIS["user"][1], style="primary"),
+         InlineKeyboardButton("Add Balance", callback_data="user_add_funds", icon_custom_emoji_id=EMOJIS["money"][1], style="primary")],
+        [InlineKeyboardButton("My Keys", callback_data="user_my_keys_0", icon_custom_emoji_id=EMOJIS["key"][1], style="success"),
+         InlineKeyboardButton("Setup Guide", callback_data="user_how_to", icon_custom_emoji_id=EMOJIS["rocket"][1], style="success")],
+        [InlineKeyboardButton("Live Stock", callback_data="user_stock", icon_custom_emoji_id=EMOJIS["stock"][1], style="success"),
+         InlineKeyboardButton("Support", callback_data="user_contact", icon_custom_emoji_id=EMOJIS["contact"][1], style="success")],
+        [InlineKeyboardButton("Referral", callback_data="user_referral", icon_custom_emoji_id=EMOJIS["gift"][1], style="danger"),
+         InlineKeyboardButton("Downloads", callback_data="user_downloads", icon_custom_emoji_id=EMOJIS["disk"][1], style="danger")],
     ])
 
 
@@ -1417,14 +1508,39 @@ def cancel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton("Cancel Process", callback_data="cancel_conv", icon_custom_emoji_id=EMOJIS["fail"][1], style="danger")]])
 
 
+async def _is_maintenance_on() -> bool:
+    try:
+        if hasattr(db, "get_setting"):
+            return str(await db.get_setting("maintenance_mode", "0")) == "1"
+    except Exception:
+        pass
+    return False
+
+
+async def _admin_header_text() -> str:
+    is_maint = await _is_maintenance_on()
+    line = get_line(10)
+    if is_maint:
+        status_line = f"{ce('siren')} <b>Status: MAINTENANCE ON — Users Blocked!</b>"
+    else:
+        status_line = f"{ce('success')} <b>Status: Store ONLINE</b>"
+    return (
+        f"<blockquote><b>{ce('admin')} ENTERPRISE ADMIN PANEL {ce('sparkle')}</b>\n"
+        f"{status_line}</blockquote>\n"
+        f"{line}\n"
+        f"<i>{ce('down')} Manage panels, users, media &amp; broadcasts below:</i>"
+    )
+
+
 async def admin_menu_kb(user_id: int) -> InlineKeyboardMarkup:
     is_super = user_id in ADMIN_IDS
-    
+    is_maint = await _is_maintenance_on()
+
     buttons = []
-    
+
     # Dashboard / Stats
     buttons.append([InlineKeyboardButton("Dashboard", callback_data="admin_stats", icon_custom_emoji_id=EMOJIS["stats"][1], style="primary")])
-    
+
     if is_super:
         # Full Admin Options
         buttons.append([
@@ -1435,7 +1551,7 @@ async def admin_menu_kb(user_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton("Users", callback_data="admin_users", icon_custom_emoji_id=EMOJIS["user"][1], style="primary"),
             InlineKeyboardButton("Pending Payments", callback_data="admin_pending_payments", icon_custom_emoji_id=EMOJIS["pending"][1], style="primary")
         ])
-    
+
     # Staff/Admin Broadcast
     buttons.append([
         InlineKeyboardButton("Broadcast", callback_data="admin_broadcast", icon_custom_emoji_id=EMOJIS["broadcast"][1], style="primary"),
@@ -1456,15 +1572,20 @@ async def admin_menu_kb(user_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton("Content / FAQ", callback_data="admin_faq", icon_custom_emoji_id=EMOJIS["memo"][1], style="primary")
         ])
         buttons.append([
-            InlineKeyboardButton("Maintenance", callback_data="adm_maintenance", icon_custom_emoji_id=EMOJIS["tools"][1], style="primary"),
+            InlineKeyboardButton(
+                "Maintenance: ON" if is_maint else "Maintenance: OFF",
+                callback_data="adm_maintenance",
+                icon_custom_emoji_id=EMOJIS["siren"][1] if is_maint else EMOJIS["tools"][1],
+                style="danger" if is_maint else "success",
+            ),
             InlineKeyboardButton("Backup DB", callback_data="adm_export_db", icon_custom_emoji_id=EMOJIS["disk"][1], style="primary")
         ])
         buttons.append([
             InlineKeyboardButton("Payment Setup (UPI / Razorpay)", callback_data="admin_svc_session", icon_custom_emoji_id=EMOJIS["card"][1], style="primary")
         ])
-    
+
     buttons.append([InlineKeyboardButton("Exit Admin", callback_data="user_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")])
-    
+
     return InlineKeyboardMarkup(buttons)
 
 
@@ -1599,6 +1720,53 @@ async def notify_new_member(context: ContextTypes.DEFAULT_TYPE, user, member_cou
                 break
 
 
+async def _play_start_animation(bot_client, chat_id: int, *, is_new: bool = False):
+    """Play a snappy loading animation (<1s) before revealing /start."""
+    if not bot_client or not callable(getattr(bot_client, "send_chat_action", None)):
+        return
+    try:
+        await bot_client.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+    except Exception:
+        pass
+    frames = [
+        (
+            f"<blockquote><b>{ce('sparkle')} Loading Hack Store...</b>\n"
+            f"<code>▰▰▱▱▱▱▱▱▱▱  22%</code>\n"
+            f"<i>Connecting to server...</i></blockquote>"
+        ),
+        (
+            f"<blockquote><b>{ce('rocket')} Syncing Panels &amp; Live Stock...</b>\n"
+            f"<code>▰▰▰▰▰▰▱▱▱▱  64%</code>\n"
+            f"<i>Checking availability...</i></blockquote>"
+        ),
+        (
+            f"<blockquote><b>{ce('success')} Store Ready!</b>\n"
+            f"<code>▰▰▰▰▰▰▰▰▰▰ 100%</code>\n"
+            f"<i>{'Preparing your setup guide...' if is_new else 'Opening main menu...'}</i></blockquote>"
+        ),
+    ]
+    loader = None
+    try:
+        loader = await bot_client.send_message(
+            chat_id=chat_id,
+            text=frames[0],
+            parse_mode=ParseMode.HTML,
+        )
+        for frame in frames[1:]:
+            await asyncio.sleep(0.28)
+            if loader and callable(getattr(loader, "edit_text", None)):
+                await loader.edit_text(text=frame, parse_mode=ParseMode.HTML)
+        await asyncio.sleep(0.22)
+    except Exception as exc:
+        logger.debug("Start animation skipped (%s).", type(exc).__name__)
+    finally:
+        if loader and callable(getattr(loader, "delete", None)):
+            try:
+                await loader.delete()
+            except Exception:
+                pass
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     referrer_id = None
@@ -1647,12 +1815,16 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     bal = user_data.get("balance", 0) / 100
-    welcome = _welcome_text(bal)
+    welcome = _welcome_text(bal, first_name=user.first_name, user_id=user.id)
     kb = main_menu_kb()
     chat = getattr(update, "effective_chat", None)
     is_private = (chat is None) or (getattr(chat, "type", "private") == "private")
     chat_id = chat.id if chat is not None else user.id
     effect_id = (EFFECT_PARTY if is_new else EFFECT_FIRE) if is_private else None
+
+    # Play sleek loading animation on /start in private chats
+    if is_private and getattr(context, "bot", None) is not None:
+        await _play_start_animation(context.bot, chat_id, is_new=is_new)
 
     # First-time users automatically receive the admin-configured Setup Video first!
     if is_new and getattr(context, "bot", None) is not None:
@@ -1721,7 +1893,11 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
             await query.answer()
             user_data = await db.get_user(user_id)
             bal = user_data.get("balance", 0) / 100
-            welcome = _welcome_text(bal)
+            welcome = _welcome_text(
+                bal,
+                first_name=getattr(query.from_user, "first_name", None) or user_data.get("first_name"),
+                user_id=user_id,
+            )
             kb = main_menu_kb()
             start_media_url = await db.get_setting("start_media_url", None)
             start_media_type = await db.get_setting("start_media_type", None)
@@ -1747,9 +1923,13 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
         # ── Buy Panel (4 strictly separated categories) ────────────────────────
         elif data == "user_buy_hack":
             await query.answer()
+            line = get_line(10)
             text = (
-                f"<blockquote><b>{ce('cart')} SELECT YOUR DEVICE</b></blockquote>\n\n"
-                f"<i>Pick your platform to see compatible panels, demos &amp; APK downloads:</i>"
+                f"<blockquote><b>{ce('cart')} SELECT YOUR DEVICE {ce('sparkle')}</b></blockquote>\n"
+                f"{line}\n"
+                f"<i>{ce('shield')} Pick your platform to view compatible panels, live demos &amp; direct APK downloads:</i>\n"
+                f"{line}\n"
+                f"{ce('down')} <b>Choose a category below:</b>"
             )
             buttons = [
                 [InlineKeyboardButton("Root", callback_data="buy_cat_root",
@@ -1775,17 +1955,21 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
             products = await db.get_active_products_by_cat(cat_norm)
             cat_title = _category_title(cat_norm)
             cat_em = ce(_category_emoji_key(cat_norm))
+            line = get_line(10)
             if not products:
                 await safe_edit_text(
                     update, context,
-                    f"<blockquote>{cat_em} <b>{cat_title} PANELS</b></blockquote>\n\n"
-                    f"<i>No panels added in {cat_title} yet. Check back soon!</i>",
+                    f"<blockquote>{cat_em} <b>{cat_title} PANELS</b> {ce('sparkle')}</blockquote>\n"
+                    f"{line}\n"
+                    f"<i>{ce('warning')} No panels added in {cat_title} yet. Check back soon!</i>",
                     back_kb("user_buy_hack"),
                 )
                 return
             text = (
-                f"<blockquote><b>{cat_em} {cat_title} PANELS</b></blockquote>\n\n"
-                f"<i>Tap any panel to view demo video, download APK &amp; buy plans:</i>"
+                f"<blockquote><b>{cat_em} {cat_title} PANELS {ce('fire')}</b></blockquote>\n"
+                f"{line}\n"
+                f"<i>{ce('rocket')} Tap any panel to view demo, download APK &amp; buy instantly:</i>\n"
+                f"{ce('down')} <b>Available Panels ({len(products)}):</b>"
             )
             buttons = [
                 [_prod_button(p, f"buy_prod_{p['id']}")]
@@ -1850,16 +2034,18 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
             if not _is_valid_media(demo_url, demo_type):
                 await query.answer("Demo video is not available for this panel yet.", show_alert=True)
                 return
-            await query.answer("Loading demo video…")
+            await query.answer("Loading demo…")
             safe_name = html.escape(str(prod.get("name", "Panel")))
             global_dl_link = await db.get_setting("global_channel_link", "")
             prod_apk = prod.get("download_link")
             apk_url = prod_apk if _is_valid_http_url(prod_apk) else (global_dl_link if _is_valid_http_url(global_dl_link) else None)
             caption = (
-                f"<blockquote><b>{ce('rocket')} DEMO: {safe_name}</b></blockquote>\n\n"
-                f"<i>Watch the live preview above, then download the APK or tap Buy Panel below!</i>"
+                f"<blockquote><b>{ce('rocket')} DEMO: {safe_name} {ce('sparkle')}</b>\n"
+                f"<i>Watch the live preview above, then download the APK or buy your key!</i></blockquote>"
             )
             btns = []
+            if demo_type == "link" and _is_valid_http_url(demo_url):
+                btns.append([InlineKeyboardButton("Open Demo Video", url=str(demo_url).strip(), icon_custom_emoji_id=EMOJIS["link"][1], style="primary")])
             action_row = [InlineKeyboardButton("Buy Plans", callback_data=f"buy_prod_{prod_id}", icon_custom_emoji_id=EMOJIS["cart"][1], style="success")]
             if apk_url:
                 action_row.append(InlineKeyboardButton("Download APK", url=str(apk_url).strip(), icon_custom_emoji_id=EMOJIS["disk"][1], style="primary"))
@@ -2010,7 +2196,7 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                     )
                     buttons = [
                         [InlineKeyboardButton("I'VE PAID", callback_data=f"verify_pay_{order_id}", icon_custom_emoji_id=EMOJIS["success"][1], style="success")],
-                        [InlineKeyboardButton("Copy Order ID", copy_text=CopyTextButton(text=order_id), icon_custom_emoji_id=EMOJIS["memo"][1])],
+                        [InlineKeyboardButton("Copy Order ID", copy_text=CopyTextButton(text=order_id))],
                         [InlineKeyboardButton("Generate New QR", callback_data=f"gen_qr_{plan_id}", icon_custom_emoji_id=EMOJIS["refresh"][1], style="primary")],
                         [InlineKeyboardButton("Cancel", callback_data=f"buy_plan_{plan_id}", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")],
                     ]
@@ -2232,7 +2418,7 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                             try: await query.message.delete()
                             except Exception: pass
                             delivered_kb = InlineKeyboardMarkup([
-                                [InlineKeyboardButton("Copy Key", copy_text=CopyTextButton(text=str(info['key'])), icon_custom_emoji_id=EMOJIS["key"][1], style="success")],
+                                [InlineKeyboardButton("Copy Key", copy_text=CopyTextButton(text=str(info['key'])), style="success")],
                                 *main_menu_kb().inline_keyboard,
                             ])
                             await _send_text_with_optional_effect(
@@ -2398,7 +2584,7 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                 f"👇 <i>Click the button below to share with your friends!</i>"
             )
             buttons = [
-                [InlineKeyboardButton("Copy Invite Link", copy_text=CopyTextButton(text=ref_link), icon_custom_emoji_id=EMOJIS["link"][1], style="success")],
+                [InlineKeyboardButton("Copy Invite Link", copy_text=CopyTextButton(text=ref_link), style="success")],
                 [InlineKeyboardButton("SHARE & INVITE FRIENDS", url=share_url, style="primary", icon_custom_emoji_id=EMOJIS["outbox"][1])],
                 [InlineKeyboardButton("Back", callback_data="user_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")],
             ]
@@ -2456,21 +2642,24 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
             safe_name = html.escape(str(user_data.get("first_name") or "User"))
             safe_uname = html.escape(str(user_data.get("username") or "N/A"))
             text = (
-                f"<blockquote><b>{ce('user')} USER PROFILE {ce('user')}</b></blockquote>\n\n"
-                f"<b>ID:</b> <code>{user_data.get('user_id')}</code>\n"
-                f"<b>Name:</b> <b>{safe_name}</b>\n"
-                f"<b>Username:</b> @{safe_uname}\n"
-                f"<b>Joined:</b> <b>{(user_data.get('joined_date') or '')[:10]}</b>\n"
-                f"{get_line(12)}\n"
-                f"<b>{ce('money')} Balance:</b> ₹{user_data.get('balance', 0)/100:.2f}\n"
-                f"<b>{ce('stats')} Spent:</b> ₹{total_spent:.2f}\n"
-                f"<b>{ce('key')} Keys:</b> {keys_count}\n\n"
-                f"<i>Note: Profile fetches your current Telegram Photo.</i>"
+                f"{ce('user')} <b>—— USER PROFILE ——</b> {ce('user')}\n\n"
+                f"<blockquote>"
+                f"{ce('memo')} <b>ID:</b> <code>{user_data.get('user_id')}</code>\n"
+                f"{ce('name_icon')} <b>Name:</b> <b>{safe_name}</b>\n"
+                f"{ce('link')} <b>Username:</b> @{safe_uname}\n"
+                f"{ce('time')} <b>Joined:</b> <b>{(user_data.get('joined_date') or '')[:10]}</b>"
+                f"</blockquote>\n"
+                f"{get_line(10)}\n"
+                f"{ce('money')} <b>Balance:</b> <code>₹{user_data.get('balance', 0)/100:.2f}</code>\n"
+                f"{ce('stats')} <b>Spent:</b> <code>₹{total_spent:.2f}</code>\n"
+                f"{ce('key')} <b>Keys:</b> <code>{keys_count}</code>\n"
+                f"{get_line(10)}\n"
+                f"<i>{ce('sparkle')} Profile fetches your current Telegram Photo.</i>"
             )
             buttons = [
                 [InlineKeyboardButton("MY KEYS", callback_data="user_my_keys_0", icon_custom_emoji_id=EMOJIS["key"][1], style="primary"),
                  InlineKeyboardButton("ADD FUND", callback_data="user_add_funds", icon_custom_emoji_id=EMOJIS["money"][1], style="success")],
-                [InlineKeyboardButton("Copy My ID", copy_text=CopyTextButton(text=str(user_id)), icon_custom_emoji_id=EMOJIS["memo"][1])],
+                [InlineKeyboardButton("Copy My ID", copy_text=CopyTextButton(text=str(user_id)))],
                 [InlineKeyboardButton("Back", callback_data="user_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")],
             ]
             kb = InlineKeyboardMarkup(buttons)
@@ -2517,7 +2706,6 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                     InlineKeyboardButton(
                         f"Copy #{idx}",
                         copy_text=CopyTextButton(text=str(k['key_value'])),
-                        icon_custom_emoji_id=EMOJIS["key"][1],
                     )
                 )
             text += "<blockquote expandable>" + "\n".join(key_entries) + "</blockquote>"
@@ -2641,7 +2829,7 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                     f"<i>{ce('rocket')} Thank you for choosing Hack Store!</i>"
                 )
                 delivered_kb = InlineKeyboardMarkup([
-                    [InlineKeyboardButton("Copy Key", copy_text=CopyTextButton(text=str(delivery_data['key'])), icon_custom_emoji_id=EMOJIS["key"][1], style="success")],
+                    [InlineKeyboardButton("Copy Key", copy_text=CopyTextButton(text=str(delivery_data['key'])), style="success")],
                     *main_menu_kb().inline_keyboard,
                 ])
                 try:
@@ -2679,9 +2867,10 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
             await query.answer()
             sup_user = await db.get_setting("support_user")
             text = (
-                f"<blockquote><b>{ce('contact')} NEED HELP? WE'RE HERE!</b></blockquote>\n\n"
-                f"For direct support, questions, or issue resolution, contact our admin or open a ticket.\n\n"
-                f"<b>{ce('admin')} Admin:</b> {sup_user}"
+                f"{ce('contact')} <b>—— SUPPORT DESK ——</b> {ce('contact')}\n\n"
+                f"<blockquote><i>{ce('sparkle')} For direct support, questions, or issue resolution, contact our admin or open a ticket below.</i></blockquote>\n"
+                f"{get_line(10)}\n"
+                f"{ce('admin')} <b>Admin:</b> {html.escape(str(sup_user))}"
             )
             buttons = [
                 [InlineKeyboardButton("Open Support Ticket", callback_data="user_ticket", style="primary", icon_custom_emoji_id=EMOJIS["ticket"][1])],
@@ -2700,8 +2889,9 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     kb = await admin_menu_kb(user_id)
+    header = await _admin_header_text()
     await update.message.reply_text(
-        f"<blockquote><b>{ce('admin')} ENTERPRISE ADMIN PANEL</b></blockquote>",
+        header,
         reply_markup=kb, parse_mode=ParseMode.HTML,
     )
 
@@ -2711,13 +2901,13 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
     query = update.callback_query
     data = query.data
     user_id = query.from_user.id
-    
+
     # Super Admin Only actions
     super_only = [
         "admin_products", "admin_keys", "admin_users", "admin_pending_payments",
-        "admin_resellers", "admin_settings", "adm_maintenance", "admin_svc_session",
-        "adm_gateway_", "adm_export_db", "admin_staff_list", "adm_start_media",
-        "adm_set_start_media", "adm_preview_start_media", "adm_clear_start_media",
+        "admin_resellers", "admin_settings", "adm_maintenance", "adm_maint_",
+        "admin_svc_session", "adm_gateway_", "adm_export_db", "admin_staff_list",
+        "adm_start_media", "adm_set_start_media", "adm_preview_start_media", "adm_clear_start_media",
         "adm_setup_video", "adm_set_setup_video", "adm_set_setup_caption",
         "adm_toggle_setup_video", "adm_preview_setup_video", "adm_clear_setup_video",
         "adm_edit_cat_", "adm_set_cat_", "adm_edit_media_", "adm_clear_media_",
@@ -2725,7 +2915,7 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
         "adm_edit_apk_", "adm_preview_prod_",
         "adm_uinfo_", "adm_utogban_", "admin_faq", "admin_promos",
     ]
-    
+
     if any(data.startswith(s) for s in super_only) and user_id not in ADMIN_IDS:
         await query.answer("Super Admin Only!", show_alert=True)
         return
@@ -2734,9 +2924,10 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
         if data == "admin_main":
             await query.answer()
             kb = await admin_menu_kb(user_id)
+            header = await _admin_header_text()
             await safe_edit_text(
                 update, context,
-                f"<blockquote><b>{ce('admin')} ENTERPRISE ADMIN PANEL</b></blockquote>",
+                header,
                 kb,
             )
 
@@ -2845,24 +3036,80 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
             except Exception as e:
                 await safe_edit_text(update, context, f"Error exporting DB: {e}", back_kb("admin_main"))
 
-        # ── Maintenance ────────────────────────────────────────────────────────
+        # ── Maintenance (2-step safe control panel — prevents accidental toggles!) ─
         elif data == "adm_maintenance":
             await query.answer()
-            current = await db.get_setting("maintenance_mode", "0")
-            new_mode = "0" if current == "1" else "1"
-            await db.set_setting("maintenance_mode", new_mode)
-            await db.log_admin_action(user_id, "Toggled Maintenance", f"New Status: {new_mode}")
+            is_maint = str(await db.get_setting("maintenance_mode", "0")) == "1"
+            line = get_line(10)
             status = (
-                f"<b>{ce('fail')} ACTIVE (Users Blocked)</b>"
-                if new_mode == "1"
-                else f"<b>{ce('success')} INACTIVE (Users Allowed)</b>"
+                f"{ce('siren')} <b>ACTIVE (Users Blocked)</b>"
+                if is_maint
+                else f"{ce('success')} <b>OFF (Store is LIVE)</b>"
             )
-            text = f"<blockquote><b>{ce('tools')} MAINTENANCE MODE</b></blockquote>\n\nCurrent Status: {status}"
+            action_btn = (
+                InlineKeyboardButton("Turn OFF Maintenance (Go LIVE)", callback_data="adm_maint_ask_off", style="success", icon_custom_emoji_id=EMOJIS["success"][1])
+                if is_maint
+                else InlineKeyboardButton("Turn ON Maintenance", callback_data="adm_maint_ask_on", style="danger", icon_custom_emoji_id=EMOJIS["siren"][1])
+            )
+            text = (
+                f"<blockquote><b>{ce('tools')} MAINTENANCE CONTROL {ce('shield')}</b></blockquote>\n"
+                f"{line}\n"
+                f"<b>Current Status:</b> {status}\n\n"
+                f"<i>• When <b>ON</b>: normal users see a Maintenance alert and cannot browse or buy.\n"
+                f"• Admins can always access /admin normally.\n"
+                f"• Confirmation is required before switching so it never turns ON by mistake.</i>"
+            )
             buttons = [
-                [InlineKeyboardButton("Toggle Mode", callback_data="adm_maintenance", style="danger", icon_custom_emoji_id=EMOJIS["loop"][1])],
-                [InlineKeyboardButton("Back", callback_data="admin_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")],
+                [action_btn],
+                [InlineKeyboardButton("Back to Admin", callback_data="admin_main", icon_custom_emoji_id=EMOJIS["back"][1], style="primary")],
             ]
             await safe_edit_text(update, context, text, InlineKeyboardMarkup(buttons))
+
+        elif data in ("adm_maint_ask_on", "adm_maint_ask_off"):
+            await query.answer()
+            turning_on = (data == "adm_maint_ask_on")
+            line = get_line(10)
+            if turning_on:
+                text = (
+                    f"<blockquote><b>{ce('warning')} CONFIRM: TURN ON MAINTENANCE?</b></blockquote>\n"
+                    f"{line}\n"
+                    f"<i>All normal users will be <b>blocked</b> from using the bot until you turn Maintenance OFF.</i>"
+                )
+                confirm_btn = InlineKeyboardButton("YES, Turn ON", callback_data="adm_maint_set_1", style="danger", icon_custom_emoji_id=EMOJIS["siren"][1])
+            else:
+                text = (
+                    f"<blockquote><b>{ce('success')} CONFIRM: TURN OFF MAINTENANCE?</b></blockquote>\n"
+                    f"{line}\n"
+                    f"<i>The store will immediately go <b>LIVE</b> for all users again.</i>"
+                )
+                confirm_btn = InlineKeyboardButton("YES, Go LIVE", callback_data="adm_maint_set_0", style="success", icon_custom_emoji_id=EMOJIS["success"][1])
+            buttons = [
+                [confirm_btn],
+                [InlineKeyboardButton("Cancel", callback_data="adm_maintenance", style="primary", icon_custom_emoji_id=EMOJIS["back"][1])],
+            ]
+            await safe_edit_text(update, context, text, InlineKeyboardMarkup(buttons))
+
+        elif data in ("adm_maint_set_1", "adm_maint_set_0"):
+            new_mode = "1" if data == "adm_maint_set_1" else "0"
+            await db.set_setting("maintenance_mode", new_mode)
+            actor = query.from_user
+            actor_tag = f"@{html.escape(actor.username)}" if getattr(actor, "username", None) else f"ID:{actor.id}"
+            await db.log_admin_action(user_id, "Changed Maintenance", f"Status: {new_mode}")
+            await query.answer("Maintenance turned ON!" if new_mode == "1" else "Store is now LIVE!")
+            status = (
+                f"{ce('siren')} <b>ACTIVE (Users Blocked)</b>"
+                if new_mode == "1"
+                else f"{ce('success')} <b>OFF (Store is LIVE)</b>"
+            )
+            await notify_admins(
+                context,
+                f"<blockquote><b>{ce('siren') if new_mode == '1' else ce('success')} MAINTENANCE UPDATED</b></blockquote>\n"
+                f"<b>New Status:</b> {status}\n"
+                f"<b>Changed By:</b> <code>{actor_tag}</code>",
+            )
+            kb = await admin_menu_kb(user_id)
+            header = await _admin_header_text()
+            await safe_edit_text(update, context, header, kb)
 
         # ── UPI Session Management (PaymentManager SDK) ────────────────────
         elif data == "admin_svc_session":
@@ -3195,7 +3442,6 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
                     InlineKeyboardButton(
                         "Copy ID",
                         copy_text=CopyTextButton(text=str(target_uid)),
-                        icon_custom_emoji_id=EMOJIS["memo"][1],
                     ),
                 ],
                 [InlineKeyboardButton("Admin Panel", callback_data="admin_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")],
@@ -3231,7 +3477,7 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
             await _send_media_message(
                 context.bot,
                 query.message.chat_id,
-                _welcome_text(0.0),
+                _welcome_text(0.0, first_name=getattr(query.from_user, "first_name", None), user_id=user_id),
                 back_kb("adm_start_media"),
                 media_url=sm_url,
                 media_type=sm_type,
@@ -3989,8 +4235,10 @@ async def prompt_edit_prod_media(update: Update, context: ContextTypes.DEFAULT_T
     context.user_data["media_flow_is_new"] = False
     await safe_edit_text(
         update, context,
-        f"<blockquote><b>{ce('sparkle')} SET / UPDATE PRODUCT MEDIA</b></blockquote>\n\n"
-        f"<i>Send an Image (Photo), Video, or Animation (GIF) — or a direct https:// media URL — to display on this product page.</i>",
+        f"<blockquote><b>{ce('sparkle')} SET / UPDATE PRODUCT MEDIA</b></blockquote>\n"
+        f"{get_line(10)}\n"
+        f"<i>Send an <b>Image (Photo)</b>, <b>Video</b>, <b>GIF</b>, or <b>ANY https:// link</b> (t.me, YouTube, ImgBB, CDN, etc.).\n"
+        f"Links display as an <b>invisible large preview right ABOVE</b> the quote card!</i>",
         cancel_kb(),
     )
     return WAIT_FOR_PROD_MEDIA
@@ -4135,14 +4383,9 @@ async def receive_prod_demo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return ConversationHandler.END
     msg = update.effective_message
     demo_url, demo_type = _extract_media_from_message(msg)
-    # Plain URLs like YouTube/t.me links should open as external demo link buttons
-    if demo_url and (getattr(msg, "text", None) or "").strip().startswith(("http://", "https://")):
-        lower_path = demo_url.split("?", 1)[0].split("#", 1)[0].lower()
-        if not lower_path.endswith((".mp4", ".mov", ".webm", ".m4v", ".gif", ".png", ".jpg", ".jpeg", ".webp")):
-            demo_type = "link"
     if not demo_url or not demo_type:
         await msg.reply_text(
-            f"<blockquote>{ce('warning')} Please send a <b>Video</b>, <b>GIF</b>, <b>Photo</b>, or a valid <b>https://</b> link.</blockquote>",
+            f"<blockquote>{ce('warning')} Please send a <b>Video</b>, <b>GIF</b>, <b>Photo</b>, or any <b>https://</b> link (YouTube, t.me, Drive, CDN, etc.).</blockquote>",
             reply_markup=cancel_kb(), parse_mode=ParseMode.HTML,
         )
         return WAIT_FOR_PROD_DEMO
@@ -4150,21 +4393,15 @@ async def receive_prod_demo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await db.log_admin_action(update.effective_user.id, "Updated Product Demo", f"PID: {prod_id}, Type: {demo_type}")
     p = await db.get_product(prod_id)
     text, markup = _admin_product_view(p)
-    if demo_type in VALID_MEDIA_TYPES:
-        await _send_media_message(
-            context.bot,
-            update.effective_chat.id,
-            f"<blockquote>{ce('success')} <b>Demo Video Saved!</b></blockquote>\n\n{text}",
-            markup,
-            media_url=demo_url,
-            media_type=demo_type,
-            header_text=f"<blockquote>{ce('success')} <b>Demo Video Saved!</b></blockquote>",
-        )
-    else:
-        await msg.reply_text(
-            f"<blockquote>{ce('success')} <b>Demo Link Saved!</b></blockquote>\n\n{text}",
-            reply_markup=markup, parse_mode=ParseMode.HTML,
-        )
+    await _send_media_message(
+        context.bot,
+        update.effective_chat.id,
+        f"<blockquote>{ce('success')} <b>Demo Saved ({_media_label(demo_url, demo_type)})!</b></blockquote>\n\n{text}",
+        markup,
+        media_url=demo_url,
+        media_type=demo_type,
+        header_text=f"<blockquote>{ce('success')} <b>Demo Saved!</b></blockquote>",
+    )
     context.user_data.clear()
     return ConversationHandler.END
 
@@ -4304,9 +4541,10 @@ async def prompt_start_media(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await update.callback_query.answer()
     await safe_edit_text(
         update, context,
-        f"<blockquote><b>{ce('sparkle')} UPDATE /START MEDIA</b></blockquote>\n\n"
-        f"<i>Send any Image (Photo), Video, or Animation (GIF) — or a direct https:// URL — "
-        f"to show on the bot's /start welcome screen!</i>",
+        f"<blockquote><b>{ce('sparkle')} UPDATE /START MEDIA</b></blockquote>\n"
+        f"{get_line(10)}\n"
+        f"<i>Send any <b>Image (Photo)</b>, <b>Video</b>, <b>GIF</b>, or <b>ANY https:// link</b> (t.me, YouTube, ImgBB, CDN, etc.).\n"
+        f"Links render as an <b>invisible large preview ABOVE</b> your welcome quote!</i>",
         cancel_kb(),
     )
     return WAIT_FOR_START_MEDIA
