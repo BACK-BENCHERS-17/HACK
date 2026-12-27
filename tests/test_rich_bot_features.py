@@ -261,7 +261,7 @@ class CustomEmojiDemoApkAndSetupVideoTests(unittest.IsolatedAsyncioTestCase):
             get_product=AsyncMock(return_value=prod),
         )
         fake_bot = types.SimpleNamespace(send_video=AsyncMock(), send_message=AsyncMock())
-        msg = types.SimpleNamespace(chat_id=42)
+        msg = types.SimpleNamespace(chat_id=42, photo=None, video=None, animation=None, document=None, delete=AsyncMock())
         query = types.SimpleNamespace(
             data="prod_demo_9", answer=AsyncMock(), from_user=types.SimpleNamespace(id=42), message=msg,
         )
@@ -449,8 +449,63 @@ class MediaExtractionAndDeliveryTests(unittest.IsolatedAsyncioTestCase):
             )
         elapsed = time.monotonic() - t0
         self.assertEqual(fake_bot.copy_message.await_count, 50)
-        # 50 * 0.05s sequentially would take >=2.5s; at 25x concurrency it takes ~0.1s.
+        # 50 * 0.05s sequentially would take >=2.5s; at 28x concurrency it takes ~0.1s.
         self.assertLess(elapsed, 0.8)
+
+    async def test_broadcast_uses_bulk_db_write_instead_of_per_user_writes(self):
+        status_msg = types.SimpleNamespace(edit_text=AsyncMock())
+        src_msg = types.SimpleNamespace(chat_id=1, message_id=9, reply_text=AsyncMock(return_value=status_msg))
+        user_ids = list(range(1, 21))
+        fake_db = types.SimpleNamespace(
+            bulk_record_broadcast_results=AsyncMock(),
+            record_broadcast_result=AsyncMock(),
+            log_admin_action=AsyncMock(),
+        )
+        fake_bot = types.SimpleNamespace(copy_message=AsyncMock())
+        ctx = types.SimpleNamespace(bot=fake_bot)
+        with patch.object(bot, "db", fake_db):
+            await bot._run_broadcast_job(
+                ctx, src_msg, status_msg, 1, user_ids,
+                is_forwarded=False, mode="copy", reply_markup=bot._broadcast_action_kb(),
+            )
+        fake_db.bulk_record_broadcast_results.assert_awaited_once()
+        self.assertEqual(len(fake_db.bulk_record_broadcast_results.await_args.args[0]), 20)
+        fake_db.record_broadcast_result.assert_not_awaited()
+
+    async def test_settings_and_active_user_caches_eliminate_redundant_db_calls(self):
+        db_mod = _load_database_module()
+        mgr = db_mod.DatabaseManager.__new__(db_mod.DatabaseManager)
+        store = {"maintenance_mode": {"_id": "maintenance_mode", "value": "0"}}
+        find_calls = {"count": 0}
+        update_calls = {"count": 0}
+
+        class _SettingsCol:
+            def find_one(self, q):
+                find_calls["count"] += 1
+                return store.get(q["_id"])
+
+            def update_one(self, q, u, upsert=False):
+                update_calls["count"] += 1
+                store[q["_id"]] = {"_id": q["_id"], "value": u["$set"]["value"]}
+
+        class _UsersCol:
+            def update_one(self, q, u, upsert=False):
+                update_calls["count"] += 1
+                return types.SimpleNamespace(upserted_id=None)
+
+        mgr.db = types.SimpleNamespace(settings=_SettingsCol(), users=_UsersCol())
+        self.assertEqual(await mgr.get_setting("maintenance_mode", "0"), "0")
+        self.assertEqual(await mgr.get_setting("maintenance_mode", "0"), "0")
+        self.assertEqual(find_calls["count"], 1)  # Cached!
+        await mgr.set_setting("maintenance_mode", "1")
+        self.assertEqual(await mgr.get_setting("maintenance_mode", "0"), "1")
+        self.assertEqual(find_calls["count"], 1)  # Updated in cache immediately!
+
+        # Active user seen cache skips redundant last_active write within 60s
+        before = update_calls["count"]
+        await mgr.add_user(42, "u", "User")
+        await mgr.add_user(42, "u", "User")
+        self.assertEqual(update_calls["count"] - before, 1)
 
     async def test_broadcast_runs_in_background_when_application_is_running(self):
         started = asyncio.Event()
@@ -524,18 +579,18 @@ class NewUserViewProfileAndBotApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(copy_btn.icon_custom_emoji_id)
 
     async def test_start_animation_streams_frames_and_has_no_ai_wording(self):
-        loader = types.SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
-        fake_bot = types.SimpleNamespace(
-            send_chat_action=AsyncMock(),
-            send_message=AsyncMock(return_value=loader),
-        )
+        fake_bot = types.SimpleNamespace(send_message_draft=AsyncMock(return_value=True))
         with patch.object(bot.asyncio, "sleep", new=AsyncMock()):
             await bot._play_start_animation(fake_bot, 42, is_new=True)
-        fake_bot.send_chat_action.assert_awaited_once()
-        fake_bot.send_message.assert_awaited_once()
-        self.assertEqual(loader.edit_text.await_count, 2)
-        loader.delete.assert_awaited_once()
-        self.assertNotIn("AI", fake_bot.send_message.await_args.kwargs["text"])
+        self.assertEqual(fake_bot.send_message_draft.await_count, 3)
+        final_text = fake_bot.send_message_draft.await_args_list[-1].kwargs["text"]
+        self.assertIn("Hey, Welcome to Hack Store", final_text)
+        self.assertNotIn("AI", final_text)
+        self.assertNotIn("▰", final_text)
+        # All frames reuse the same non-zero draft_id so Telegram morphs smoothly in place
+        ids = {call.kwargs["draft_id"] for call in fake_bot.send_message_draft.await_args_list}
+        self.assertEqual(len(ids), 1)
+        self.assertGreater(next(iter(ids)), 0)
         welcome = bot._welcome_text(150.0, first_name="Ravi", user_id=8063392786)
         self.assertIn("Welcome, Ravi", welcome)
         self.assertIn("User ID:</b> <code>8063392786</code>", welcome)
@@ -554,6 +609,37 @@ class NewUserViewProfileAndBotApiTests(unittest.IsolatedAsyncioTestCase):
         for m in re.finditer(r"InlineKeyboardButton\([^)]*copy_text=[^)]*\)", src, flags=re.DOTALL):
             self.assertNotIn("icon_custom_emoji_id", m.group(0), f"Found custom emoji on copy button: {m.group(0)}")
 
+    async def test_referral_share_has_no_raw_html_no_duplicate_url_and_inline_button(self):
+        from urllib.parse import unquote
+        fake_bot = types.SimpleNamespace(get_me=AsyncMock(return_value=types.SimpleNamespace(username="TEST_SHOP_BOT")))
+        fake_db = types.SimpleNamespace(
+            get_setting=AsyncMock(return_value="0"),
+            add_user=AsyncMock(),
+            get_user=AsyncMock(return_value={"is_banned": 0, "total_referrals": 3, "referral_earnings": 5000}),
+        )
+        msg = types.SimpleNamespace(chat_id=42)
+        query = types.SimpleNamespace(data="user_referral", answer=AsyncMock(), from_user=types.SimpleNamespace(id=42), message=msg)
+        update = types.SimpleNamespace(callback_query=query, effective_user=types.SimpleNamespace(id=42, username="u", first_name="U"), effective_message=msg)
+        ctx = types.SimpleNamespace(bot=fake_bot, user_data={})
+        with patch.object(bot, "db", fake_db), patch.object(bot, "ADMIN_IDS", []), \
+                patch.object(bot, "safe_edit_text", new_callable=AsyncMock) as edit:
+            await bot.handle_user_callbacks(update, ctx)
+        markup = edit.await_args.args[3]
+        inline_btn = markup.inline_keyboard[0][0]
+        share_btn = markup.inline_keyboard[1][0]
+        self.assertEqual(inline_btn.switch_inline_query, "ref_42")
+        decoded_share = unquote(share_btn.url)
+        self.assertNotIn("<tg-emoji", decoded_share)
+        self.assertEqual(decoded_share.count("https://t.me/TEST_SHOP_BOT?start=ref_42"), 1)
+
+        # Inline query handler replies with clean card + Open Store button
+        iq = types.SimpleNamespace(query="ref_42", from_user=types.SimpleNamespace(id=42), answer=AsyncMock())
+        await bot.handle_inline_query(types.SimpleNamespace(inline_query=iq), ctx)
+        results = iq.answer.await_args.args[0]
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].reply_markup.inline_keyboard[0][0].text, "Open Store")
+        self.assertEqual(results[0].reply_markup.inline_keyboard[0][0].url, "https://t.me/TEST_SHOP_BOT?start=ref_42")
+
     async def test_new_member_alert_falls_back_on_privacy_restricted_url(self):
         photos = types.SimpleNamespace(total_count=0, photos=[])
         fake_bot = types.SimpleNamespace(
@@ -570,6 +656,29 @@ class NewUserViewProfileAndBotApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(second_markup.inline_keyboard[0][0].url)
         self.assertEqual(second_markup.inline_keyboard[0][0].callback_data, "adm_uinfo_88")
 
+    async def test_safe_edit_screen_edits_media_and_link_preview_in_place(self):
+        # 1. Media -> Media uses edit_message_media in place (NO delete!)
+        media_msg = types.SimpleNamespace(chat_id=42, photo=[object()], video=None, animation=None, document=None, delete=AsyncMock())
+        q_media = types.SimpleNamespace(message=media_msg, edit_message_media=AsyncMock(), edit_message_text=AsyncMock())
+        upd_media = types.SimpleNamespace(callback_query=q_media)
+        ctx = types.SimpleNamespace(bot=types.SimpleNamespace(send_message=AsyncMock(), send_video=AsyncMock()))
+        await bot.safe_edit_screen(upd_media, ctx, "<b>Demo</b>", None, media_url="vid_9", media_type="video")
+        q_media.edit_message_media.assert_awaited_once()
+        media_msg.delete.assert_not_awaited()
+        ctx.bot.send_video.assert_not_awaited()
+
+        # 2. Text -> Link Preview uses edit_message_text in place (NO delete!)
+        text_msg = types.SimpleNamespace(chat_id=42, photo=None, video=None, animation=None, document=None, delete=AsyncMock())
+        q_text = types.SimpleNamespace(message=text_msg, edit_message_media=AsyncMock(), edit_message_text=AsyncMock())
+        upd_text = types.SimpleNamespace(callback_query=q_text)
+        await bot.safe_edit_screen(upd_text, ctx, "<b>Welcome</b>", None, media_url="https://t.me/ch/1", media_type="link")
+        q_text.edit_message_text.assert_awaited_once()
+        text_msg.delete.assert_not_awaited()
+        kw = q_text.edit_message_text.await_args.kwargs
+        self.assertTrue(kw["text"].startswith('<a href="https://t.me/ch/1">\u200b</a>'))
+        self.assertTrue(kw["link_preview_options"].show_above_text)
+        self.assertTrue(kw["link_preview_options"].prefer_large_media)
+
     def test_all_new_states_and_handlers_registered_and_no_invalid_style(self):
         src = inspect.getsource(bot)
         self.assertNotIn('style="default"', src)
@@ -584,8 +693,9 @@ class NewUserViewProfileAndBotApiTests(unittest.IsolatedAsyncioTestCase):
             "WAIT_FOR_SETUP_VIDEO:",
             "WAIT_FOR_SETUP_CAPTION:",
             "prod_demo_|",
-            'buy_cat_ios',
-            'buy_cat_pc',
+            "buy_cat_ios",
+            "buy_cat_pc",
+            ".concurrent_updates(64)",
         ):
             self.assertIn(token, src)
         self.assertEqual(src.count('elif data == "admin_resellers":'), 1)

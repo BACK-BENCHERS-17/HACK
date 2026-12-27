@@ -37,16 +37,23 @@ from telegram import (
     CopyTextButton,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQueryResultArticle,
+    InputMediaAnimation,
+    InputMediaPhoto,
+    InputMediaVideo,
+    InputTextMessageContent,
     LinkPreviewOptions,
 )
 from telegram.constants import ParseMode, ChatAction
 from telegram.error import BadRequest, Conflict, NetworkError, RetryAfter, TelegramError
+from telegram.request import HTTPXRequest
 from telegram.ext import (
     Application,
     ExtBot,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    InlineQueryHandler,
     MessageHandler,
     filters,
     ConversationHandler,
@@ -333,6 +340,20 @@ class SinglePollerBot(ExtBot):
     __slots__ = ("_polling_lease",)
 
     def __init__(self, token, polling_lease, **kwargs):
+        kwargs.setdefault("request", HTTPXRequest(
+            connection_pool_size=256,
+            read_timeout=15.0,
+            write_timeout=15.0,
+            connect_timeout=10.0,
+            pool_timeout=10.0,
+        ))
+        kwargs.setdefault("get_updates_request", HTTPXRequest(
+            connection_pool_size=4,
+            read_timeout=30.0,
+            write_timeout=15.0,
+            connect_timeout=10.0,
+            pool_timeout=10.0,
+        ))
         super().__init__(token=token, **kwargs)
         object.__setattr__(self, "_polling_lease", polling_lease)
 
@@ -1651,6 +1672,120 @@ async def safe_edit_text(update: Update, context: ContextTypes.DEFAULT_TYPE,
             logger.error(f"Failed fallback in safe_edit_text: {ex}")
 
 
+def _build_input_media(media_url: str, media_type: str, caption: str = None):
+    m_type = str(media_type).strip().lower()
+    m_url = str(media_url).strip()
+    if m_type == "photo":
+        return InputMediaPhoto(media=m_url, caption=caption, parse_mode=ParseMode.HTML)
+    if m_type == "video":
+        return InputMediaVideo(media=m_url, caption=caption, parse_mode=ParseMode.HTML, supports_streaming=True)
+    return InputMediaAnimation(media=m_url, caption=caption, parse_mode=ParseMode.HTML)
+
+
+async def safe_edit_screen(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    text: str,
+    reply_markup,
+    *,
+    media_url=None,
+    media_type=None,
+    header_text: str = None,
+    **kwargs,
+):
+    """Edit the existing message in place whenever Telegram allows it (editing manner).
+
+    - media -> media (caption <= 1024): edit_message_media in place (zero delete/flicker)
+    - text  -> link preview: edit_message_text with invisible large top preview in place
+    - text  -> text: edit_message_text in place
+    - Incompatible transitions (text <-> file media): replace cleanly as Telegram requires.
+    """
+    query = update.callback_query
+    msg = getattr(query, "message", None)
+    if not msg:
+        return
+    msg_has_media = bool(
+        getattr(msg, "photo", None)
+        or getattr(msg, "video", None)
+        or getattr(msg, "animation", None)
+        or getattr(msg, "document", None)
+    )
+    has_valid_media = _is_valid_media(media_url, media_type)
+    m_type = str(media_type or "").strip().lower()
+    m_url = str(media_url or "").strip()
+
+    # 1. No media requested -> edit text in place (or clean replace if leaving media)
+    if not has_valid_media:
+        await safe_edit_text(update, context, text, reply_markup, **kwargs)
+        return
+
+    # 2. Invisible large top link preview -> edits text message 100% in place!
+    if m_type == "link":
+        safe_url = html.escape(m_url, quote=True)
+        body = f'<a href="{safe_url}">{INVISIBLE_LINK_CHAR}</a>{text}'
+        preview_opts = LinkPreviewOptions(
+            url=m_url,
+            is_disabled=False,
+            prefer_large_media=True,
+            show_above_text=True,
+        )
+        if not msg_has_media:
+            try:
+                await query.edit_message_text(
+                    text=body,
+                    reply_markup=reply_markup,
+                    parse_mode=ParseMode.HTML,
+                    link_preview_options=preview_opts,
+                    **kwargs,
+                )
+                return
+            except BadRequest as exc:
+                if "message is not modified" in str(exc).lower():
+                    return
+                logger.warning("edit_message_text link preview failed (%s); sending fresh.", type(exc).__name__)
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        await _send_invisible_link_preview(context.bot, msg.chat_id, m_url, text, reply_markup, **kwargs)
+        return
+
+    # 3. File media (photo / video / animation) -> media message: edit_message_media in place!
+    fits_caption = _visible_html_len(text) <= TELEGRAM_CAPTION_LIMIT
+    if msg_has_media and fits_caption:
+        try:
+            input_media = _build_input_media(m_url, m_type, caption=text)
+            await query.edit_message_media(media=input_media, reply_markup=reply_markup)
+            return
+        except BadRequest as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+            logger.warning("edit_message_media failed (%s); trying fallback.", type(exc).__name__)
+            if _is_valid_http_url(m_url):
+                try:
+                    await msg.delete()
+                except Exception:
+                    pass
+                await _send_invisible_link_preview(context.bot, msg.chat_id, m_url, text, reply_markup, **kwargs)
+                return
+
+    # 4. Incompatible transition (text -> file media) or caption > 1024: replace cleanly
+    try:
+        await msg.delete()
+    except Exception:
+        pass
+    await _send_media_message(
+        context.bot,
+        msg.chat_id,
+        text,
+        reply_markup,
+        media_url=m_url,
+        media_type=m_type,
+        header_text=header_text,
+        **kwargs,
+    )
+
+
 # ==============================================================================
 # 8. USER HANDLERS
 # ==============================================================================
@@ -1721,50 +1856,27 @@ async def notify_new_member(context: ContextTypes.DEFAULT_TYPE, user, member_cou
 
 
 async def _play_start_animation(bot_client, chat_id: int, *, is_new: bool = False):
-    """Play a snappy loading animation (<1s) before revealing /start."""
-    if not bot_client or not callable(getattr(bot_client, "send_chat_action", None)):
+    """Stream a sleek native Telegram draft shimmer greeting using Bot API sendMessageDraft."""
+    draft_fn = getattr(bot_client, "send_message_draft", None)
+    if not bot_client or not callable(draft_fn):
         return
-    try:
-        await bot_client.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
-    except Exception:
-        pass
+    draft_id = (int(time.time() * 1000) ^ int(chat_id)) % 2_000_000_000 or 1
     frames = [
-        (
-            f"<blockquote><b>{ce('sparkle')} Loading Hack Store...</b>\n"
-            f"<code>▰▰▱▱▱▱▱▱▱▱  22%</code>\n"
-            f"<i>Connecting to server...</i></blockquote>"
-        ),
-        (
-            f"<blockquote><b>{ce('rocket')} Syncing Panels &amp; Live Stock...</b>\n"
-            f"<code>▰▰▰▰▰▰▱▱▱▱  64%</code>\n"
-            f"<i>Checking availability...</i></blockquote>"
-        ),
-        (
-            f"<blockquote><b>{ce('success')} Store Ready!</b>\n"
-            f"<code>▰▰▰▰▰▰▰▰▰▰ 100%</code>\n"
-            f"<i>{'Preparing your setup guide...' if is_new else 'Opening main menu...'}</i></blockquote>"
-        ),
+        f"{ce('sparkle')} Hey,",
+        f"{ce('sparkle')} Hey, Welcome to",
+        f"{ce('sparkle')} Hey, Welcome to Hack Store",
     ]
-    loader = None
     try:
-        loader = await bot_client.send_message(
-            chat_id=chat_id,
-            text=frames[0],
-            parse_mode=ParseMode.HTML,
-        )
-        for frame in frames[1:]:
-            await asyncio.sleep(0.28)
-            if loader and callable(getattr(loader, "edit_text", None)):
-                await loader.edit_text(text=frame, parse_mode=ParseMode.HTML)
-        await asyncio.sleep(0.22)
+        for i, frame in enumerate(frames):
+            await draft_fn(
+                chat_id=chat_id,
+                draft_id=draft_id,
+                text=frame,
+                parse_mode=ParseMode.HTML,
+            )
+            await asyncio.sleep(0.22 if i < len(frames) - 1 else 0.35)
     except Exception as exc:
-        logger.debug("Start animation skipped (%s).", type(exc).__name__)
-    finally:
-        if loader and callable(getattr(loader, "delete", None)):
-            try:
-                await loader.delete()
-            except Exception:
-                pass
+        logger.debug("send_message_draft shimmer skipped (%s).", type(exc).__name__)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1822,7 +1934,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = chat.id if chat is not None else user.id
     effect_id = (EFFECT_PARTY if is_new else EFFECT_FIRE) if is_private else None
 
-    # Play sleek loading animation on /start in private chats
+    # Stream Telegram Bot API's native translucent draft shimmer greeting in private chats.
     if is_private and getattr(context, "bot", None) is not None:
         await _play_start_animation(context.bot, chat_id, is_new=is_new)
 
@@ -1901,24 +2013,12 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
             kb = main_menu_kb()
             start_media_url = await db.get_setting("start_media_url", None)
             start_media_type = await db.get_setting("start_media_type", None)
-            if _is_valid_media(start_media_url, start_media_type):
-                msg = getattr(query, "message", None)
-                if msg:
-                    try:
-                        await msg.delete()
-                    except Exception:
-                        pass
-                await _send_media_message(
-                    context.bot,
-                    query.message.chat_id,
-                    welcome,
-                    kb,
-                    media_url=start_media_url,
-                    media_type=start_media_type,
-                    header_text=f"<blockquote><b>{ce('store')} WELCOME TO HACK STORE {ce('key')}</b></blockquote>",
-                )
-            else:
-                await safe_edit_text(update, context, welcome, kb)
+            await safe_edit_screen(
+                update, context, welcome, kb,
+                media_url=start_media_url,
+                media_type=start_media_type,
+                header_text=f"<blockquote><b>{ce('store')} HACK STORE</b></blockquote>",
+            )
 
         # ── Buy Panel (4 strictly separated categories) ────────────────────────
         elif data == "user_buy_hack":
@@ -1999,29 +2099,23 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                 back_cb = "user_buy_hack"
 
             plans = await db.get_plans(prod_id)
-            stock_map = {pl["id"]: await db.get_available_key_count(pl["id"]) for pl in plans}
+            if plans:
+                counts = await asyncio.gather(*(db.get_available_key_count(pl["id"]) for pl in plans))
+                stock_map = {pl["id"]: cnt for pl, cnt in zip(plans, counts)}
+            else:
+                stock_map = {}
             global_dl_link = await db.get_setting("global_channel_link", "")
             text, markup = _build_product_card(prod, plans, stock_map, global_dl_link, back_cb)
 
             media_url = prod.get("media_url") or prod.get("image_url")
             media_type = prod.get("media_type") or ("photo" if prod.get("image_url") and not prod.get("media_url") else None)
             safe_prod_name = html.escape(str(prod.get("name", "Panel")))
-            if _is_valid_media(media_url, media_type):
-                try:
-                    await query.message.delete()
-                except Exception:
-                    pass
-                await _send_media_message(
-                    context.bot,
-                    query.message.chat_id,
-                    text,
-                    markup,
-                    media_url=media_url,
-                    media_type=media_type,
-                    header_text=f"<blockquote><b>{ce(_category_emoji_key(prod_type))} {safe_prod_name}</b></blockquote>",
-                )
-            else:
-                await safe_edit_text(update, context, text, markup)
+            await safe_edit_screen(
+                update, context, text, markup,
+                media_url=media_url,
+                media_type=media_type,
+                header_text=f"<blockquote><b>{ce(_category_emoji_key(prod_type))} {safe_prod_name}</b></blockquote>",
+            )
 
         elif data.startswith("prod_demo_"):
             prod_id = int(data.split("_")[2])
@@ -2051,11 +2145,8 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                 action_row.append(InlineKeyboardButton("Download APK", url=str(apk_url).strip(), icon_custom_emoji_id=EMOJIS["disk"][1], style="primary"))
             btns.append(action_row)
             btns.append([InlineKeyboardButton("Back to Panel", callback_data=f"buy_prod_{prod_id}", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")])
-            await _send_media_message(
-                context.bot,
-                query.message.chat_id,
-                caption,
-                InlineKeyboardMarkup(btns),
+            await safe_edit_screen(
+                update, context, caption, InlineKeyboardMarkup(btns),
                 media_url=demo_url,
                 media_type=demo_type,
                 header_text=f"<blockquote><b>{ce('rocket')} DEMO: {safe_name}</b></blockquote>",
@@ -2534,11 +2625,8 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                 [InlineKeyboardButton("Open Store", callback_data="user_buy_hack", icon_custom_emoji_id=EMOJIS["cart"][1], style="success")],
                 [InlineKeyboardButton("Back", callback_data="user_how_to", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")],
             ])
-            await _send_media_message(
-                context.bot,
-                query.message.chat_id,
-                setup_caption,
-                setup_kb,
+            await safe_edit_screen(
+                update, context, setup_caption, setup_kb,
                 media_url=setup_url,
                 media_type=setup_type,
                 header_text=f"<blockquote><b>{ce('rocket')} QUICK SETUP GUIDE</b></blockquote>",
@@ -2566,26 +2654,30 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
             user_data = await db.get_user(user_id)
             bot_info = await context.bot.get_me()
             ref_link = f"https://t.me/{bot_info.username}?start=ref_{user_id}"
+            # Plain-text share message: Telegram share/url does NOT parse HTML
+            # and automatically prepends `url`, so never include <tg-emoji> or duplicate the URL.
             share_msg = (
-                f"{ce('fire')} Join the Ultimate Hack Store! Get premium mods and scripts instantly. "
-                f"Use my link to start: {ref_link}"
+                "🔥 Join Hack Store — Premium Panels & Instant Keys!\n"
+                "⚡ Instant delivery • Safe & Trusted • 24/7 Support\n"
+                "👇 Tap the link above to open the store:"
             )
-            share_url = f"https://t.me/share/url?url={ref_link}&text={quote(share_msg)}"
+            share_url = f"https://t.me/share/url?url={quote(ref_link, safe='')}&text={quote(share_msg)}"
             text = (
-                f"<blockquote><b>{ce('gift')} HACK STORE REFERRAL PROGRAM {ce('gift')}</b></blockquote>\n\n"
-                f"<i>Invite your friends and earn a massive <b>15% LIFETIME COMMISSION</b> on every purchase!</i>\n"
-                f"{get_line(12)}\n\n"
-                f"<b>{ce('stats')} Your Referral Stats:</b>\n"
-                f"<b>{ce('user')} Total Referrals:</b> {user_data.get('total_referrals', 0)}\n"
-                f"<b>{ce('money')} Total Earnings:</b> ₹{user_data.get('referral_earnings', 0)/100:.2f}\n"
-                f"{get_line(12)}\n\n"
-                f"<b>{ce('link')} Your Personal Invite Link:</b>\n"
+                f"{ce('gift')} <b>—— REFERRAL PROGRAM ——</b> {ce('gift')}\n\n"
+                f"<blockquote><i>{ce('fire')} Invite your friends and earn <b>15% LIFETIME COMMISSION</b> on every purchase!</i></blockquote>\n"
+                f"{get_line(10)}\n"
+                f"{ce('stats')} <b>Your Referral Stats:</b>\n"
+                f"{ce('user')} <b>Total Referrals:</b> <code>{user_data.get('total_referrals', 0)}</code>\n"
+                f"{ce('money')} <b>Total Earnings:</b> <code>₹{user_data.get('referral_earnings', 0)/100:.2f}</code>\n"
+                f"{get_line(10)}\n"
+                f"{ce('link')} <b>Your Invite Link:</b>\n"
                 f"<code>{ref_link}</code>\n\n"
-                f"👇 <i>Click the button below to share with your friends!</i>"
+                f"<i>{ce('down')} Share the rich invite card WITH an <b>Open Store</b> button:</i>"
             )
             buttons = [
-                [InlineKeyboardButton("Copy Invite Link", copy_text=CopyTextButton(text=ref_link), style="success")],
-                [InlineKeyboardButton("SHARE & INVITE FRIENDS", url=share_url, style="primary", icon_custom_emoji_id=EMOJIS["outbox"][1])],
+                [InlineKeyboardButton("Share with Button", switch_inline_query=f"ref_{user_id}", style="success", icon_custom_emoji_id=EMOJIS["rocket"][1])],
+                [InlineKeyboardButton("Quick Share Link", url=share_url, style="primary", icon_custom_emoji_id=EMOJIS["outbox"][1])],
+                [InlineKeyboardButton("Copy Invite Link", copy_text=CopyTextButton(text=ref_link))],
                 [InlineKeyboardButton("Back", callback_data="user_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")],
             ]
             await safe_edit_text(update, context, text, InlineKeyboardMarkup(buttons))
@@ -2669,10 +2761,10 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                     photos.photos[0][-1].file_id if photos.total_count > 0
                     else await db.get_setting("default_pfp")
                 )
-                await query.message.delete()
-                await context.bot.send_photo(
-                    chat_id=query.message.chat_id, photo=photo_id,
-                    caption=text, reply_markup=kb, parse_mode=ParseMode.HTML,
+                await safe_edit_screen(
+                    update, context, text, kb,
+                    media_url=photo_id,
+                    media_type="photo",
                 )
             except Exception as e:
                 logger.error(f"Error fetching profile photo: {e}")
@@ -3183,22 +3275,12 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
             text, markup = _build_product_card(p, plans, stock_map, global_dl_link, f"adm_prod_{p_id}", is_preview=True)
             media_url = p.get("media_url") or p.get("image_url")
             media_type = p.get("media_type") or ("photo" if p.get("image_url") and not p.get("media_url") else None)
-            if _is_valid_media(media_url, media_type):
-                try:
-                    await query.message.delete()
-                except Exception:
-                    pass
-                await _send_media_message(
-                    context.bot,
-                    query.message.chat_id,
-                    text,
-                    markup,
-                    media_url=media_url,
-                    media_type=media_type,
-                    header_text=f"<blockquote><b>{ce(_category_emoji_key(p.get('type')))} {html.escape(str(p.get('name', 'Panel')))}</b></blockquote>",
-                )
-            else:
-                await safe_edit_text(update, context, text, markup)
+            await safe_edit_screen(
+                update, context, text, markup,
+                media_url=media_url,
+                media_type=media_type,
+                header_text=f"<blockquote><b>{ce(_category_emoji_key(p.get('type')))} {html.escape(str(p.get('name', 'Panel')))}</b></blockquote>",
+            )
 
         elif data.startswith("adm_edit_cat_"):
             await query.answer()
@@ -3474,14 +3556,13 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
             if not _is_valid_media(sm_url, sm_type):
                 await query.answer("No start media configured.", show_alert=True)
                 return
-            await _send_media_message(
-                context.bot,
-                query.message.chat_id,
+            await safe_edit_screen(
+                update, context,
                 _welcome_text(0.0, first_name=getattr(query.from_user, "first_name", None), user_id=user_id),
                 back_kb("adm_start_media"),
                 media_url=sm_url,
                 media_type=sm_type,
-                header_text=f"<blockquote><b>{ce('store')} WELCOME TO HACK STORE {ce('key')}</b></blockquote>",
+                header_text=f"<blockquote><b>{ce('store')} HACK STORE</b></blockquote>",
             )
 
         elif data == "adm_clear_start_media":
@@ -3543,9 +3624,8 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
             sv_caption = await db.get_setting("setup_video_caption", None) or (
                 f"<blockquote><b>{ce('rocket')} QUICK SETUP GUIDE</b></blockquote>"
             )
-            await _send_media_message(
-                context.bot,
-                query.message.chat_id,
+            await safe_edit_screen(
+                update, context,
                 sv_caption,
                 back_kb("adm_setup_video"),
                 media_url=sv_url,
@@ -4878,7 +4958,8 @@ async def receive_howto_vid(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # Strong references for active background broadcast tasks so GC cannot cancel them.
 _ACTIVE_BROADCAST_TASKS = set()
-BROADCAST_CONCURRENCY = 25
+BROADCAST_CONCURRENCY = 28
+BROADCAST_DB_BATCH_SIZE = 200
 
 
 def _broadcast_action_kb() -> InlineKeyboardMarkup:
@@ -5064,27 +5145,51 @@ async def _run_broadcast_job(
     failure_samples = []
     start_time = time.time()
     last_edit_ts = 0.0
+    edit_in_flight = False
+    progress_task = None
     sem = asyncio.Semaphore(max(1, int(concurrency)))
+    use_bulk_db = callable(getattr(db, "bulk_record_broadcast_results", None))
+    pending_db_results = []
 
-    async def _update_progress(force: bool = False):
-        nonlocal last_edit_ts
-        now = time.time()
-        if not force and (now - last_edit_ts) < 1.5:
+    async def _flush_db_results(force: bool = False):
+        if not use_bulk_db or not pending_db_results:
             return
-        last_edit_ts = now
-        elapsed = int(now - start_time)
+        if not force and len(pending_db_results) < BROADCAST_DB_BATCH_SIZE:
+            return
+        batch = list(pending_db_results)
+        pending_db_results.clear()
+        try:
+            await db.bulk_record_broadcast_results(batch)
+        except Exception as exc:
+            logger.warning("Bulk broadcast result save failed (%s).", type(exc).__name__)
+
+    async def _do_progress_edit(elapsed: int, s: int, f: int, b: int, d: int):
+        nonlocal edit_in_flight
         try:
             await status_msg.edit_text(
                 f"{ce('broadcast')} <b>Fast Broadcast in progress...</b>\n\n"
-                f"{ce('success')} <b>Sent:</b> {sent}\n"
-                f"{ce('fail')} <b>Failed:</b> {failed}\n"
-                f"{ce('poop')} <b>Blocked/Deleted:</b> {blocked}\n"
-                f"{ce('stats')} <b>Progress:</b> {done}/{total}\n"
+                f"{ce('success')} <b>Sent:</b> {s}\n"
+                f"{ce('fail')} <b>Failed:</b> {f}\n"
+                f"{ce('poop')} <b>Blocked/Deleted:</b> {b}\n"
+                f"{ce('stats')} <b>Progress:</b> {d}/{total}\n"
                 f"{ce('time')} <b>Elapsed:</b> {elapsed}s",
                 parse_mode=ParseMode.HTML,
             )
         except Exception:
             pass
+        finally:
+            edit_in_flight = False
+
+    def _schedule_progress():
+        nonlocal last_edit_ts, edit_in_flight, progress_task
+        now = time.time()
+        if edit_in_flight or (now - last_edit_ts) < 2.0:
+            return
+        last_edit_ts = now
+        edit_in_flight = True
+        progress_task = asyncio.create_task(_do_progress_edit(int(now - start_time), sent, failed, blocked, done))
+        _ACTIVE_BROADCAST_TASKS.add(progress_task)
+        progress_task.add_done_callback(_ACTIVE_BROADCAST_TASKS.discard)
 
     async def _worker(uid):
         nonlocal sent, failed, blocked, done, last_error
@@ -5097,25 +5202,38 @@ async def _run_broadcast_job(
                 delivery_status = "failed"
                 delivery_error = f"Unexpected broadcast error: {exc}"
 
+        if use_bulk_db:
+            pending_db_results.append((uid, delivery_status.upper(), delivery_error))
+            if len(pending_db_results) >= BROADCAST_DB_BATCH_SIZE:
+                await _flush_db_results(force=False)
+        else:
             try:
                 await db.record_broadcast_result(uid, delivery_status.upper(), delivery_error)
             except Exception as exc:
                 logger.warning("Could not save broadcast result for user %s (%s).", uid, type(exc).__name__)
 
-            done += 1
-            if delivery_status == "sent":
-                sent += 1
-            elif delivery_status == "blocked":
-                blocked += 1
-            else:
-                failed += 1
-                last_error = delivery_error or "Unknown Telegram delivery error"
-                if len(failure_samples) < 5:
-                    failure_samples.append(f"{uid}: {last_error}")
+        done += 1
+        if delivery_status == "sent":
+            sent += 1
+        elif delivery_status == "blocked":
+            blocked += 1
+        else:
+            failed += 1
+            last_error = delivery_error or "Unknown Telegram delivery error"
+            if len(failure_samples) < 5:
+                failure_samples.append(f"{uid}: {last_error}")
 
-            await _update_progress(force=False)
+        _schedule_progress()
 
     await asyncio.gather(*(_worker(uid) for uid in user_ids))
+    await _flush_db_results(force=True)
+    # Prevent any in-flight progress edit from overwriting the final summary.
+    if progress_task is not None and not progress_task.done():
+        progress_task.cancel()
+        try:
+            await progress_task
+        except (asyncio.CancelledError, Exception):
+            pass
 
     try:
         await db.log_admin_action(admin_id, "Broadcast", f"Sent: {sent}, Failed: {failed}, Blocked: {blocked}, Mode: {mode}")
@@ -5758,14 +5876,85 @@ async def receive_unban(update: Update, context: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 
+async def handle_inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Answer inline referral share queries with a rich card + Open Store button."""
+    inline_query = update.inline_query
+    if not inline_query:
+        return
+    raw_query = (inline_query.query or "").strip()
+    user_id = inline_query.from_user.id
+    if raw_query.startswith("ref_") and raw_query[4:].isdigit():
+        ref_id = raw_query[4:]
+    else:
+        ref_id = str(user_id)
+
+    bot_info = await context.bot.get_me()
+    bot_username = bot_info.username
+    ref_link = f"https://t.me/{bot_username}?start=ref_{ref_id}"
+    card_text = (
+        f"{ce('cart')} <b>—— HACK STORE ——</b> {ce('cart')}\n\n"
+        f"<blockquote>"
+        f"{ce('fire')} <b>Premium Panels &amp; Instant Keys</b>\n"
+        f"{ce('rocket')} Instant Delivery 24/7\n"
+        f"{ce('shield')} 100% Secure Payment\n"
+        f"{ce('contact')} Professional Support"
+        f"</blockquote>\n"
+        f"{get_line(10)}\n"
+        f"{ce('down')} <b>Tap the button below to open the store!</b>"
+    )
+    markup = InlineKeyboardMarkup([[
+        InlineKeyboardButton(
+            "Open Store",
+            url=ref_link,
+            icon_custom_emoji_id=EMOJIS["cart"][1],
+            style="success",
+        )
+    ]])
+    results = [
+        InlineQueryResultArticle(
+            id=f"ref_card_{ref_id}",
+            title="Share Hack Store Invite Card",
+            description="Sends a clean invite message with an Open Store button!",
+            input_message_content=InputTextMessageContent(
+                message_text=card_text,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            ),
+            reply_markup=markup,
+        )
+    ]
+    await inline_query.answer(results, cache_time=60, is_personal=True)
+
+
 # ==============================================================================
 # 11. MAIN APPLICATION BUILDER & EXECUTION
 # ==============================================================================
 def main(polling_lease=None):
-    builder = Application.builder().post_init(post_init)
+    # Dedicated tuned HTTP pools + concurrent updates so broadcasts & slow
+    # media calls NEVER block normal button taps, /start, or payments.
+    builder = (
+        Application.builder()
+        .concurrent_updates(64)
+        .post_init(post_init)
+    )
     if polling_lease is None:
-        builder = builder.token(BOT_TOKEN)
+        main_request = HTTPXRequest(
+            connection_pool_size=256,
+            read_timeout=15.0,
+            write_timeout=15.0,
+            connect_timeout=10.0,
+            pool_timeout=10.0,
+        )
+        poll_request = HTTPXRequest(
+            connection_pool_size=4,
+            read_timeout=30.0,
+            write_timeout=15.0,
+            connect_timeout=10.0,
+            pool_timeout=10.0,
+        )
+        builder = builder.token(BOT_TOKEN).request(main_request).get_updates_request(poll_request)
     else:
+        # SinglePollerBot installs the same tuned HTTPXRequest pools in __init__.
         builder = builder.bot(SinglePollerBot(BOT_TOKEN, polling_lease))
     app = builder.build()
     polling_failure = {"error": None}
@@ -5795,6 +5984,7 @@ def main(polling_lease=None):
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("admin", cmd_admin))
+    app.add_handler(InlineQueryHandler(handle_inline_query))
     # ── Admin conversation handler ─────────────────────────────────────────────
     admin_conv = ConversationHandler(
         entry_points=[

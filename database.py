@@ -1,9 +1,10 @@
 import asyncio
 import logging
+import time
 from datetime import datetime, timedelta
 from typing import List, Tuple, Dict, Any, Optional
 
-from pymongo import MongoClient, ASCENDING, DESCENDING, ReturnDocument
+from pymongo import MongoClient, ASCENDING, DESCENDING, ReturnDocument, UpdateOne
 from pymongo.errors import DuplicateKeyError
 from bson.json_util import dumps as bson_dumps
 
@@ -24,9 +25,21 @@ class DatabaseManager:
         "fund_requests", "tickets", "admin_logs",
     )
 
+    SETTINGS_CACHE_TTL = 30.0
+    USER_SEEN_TTL = 60.0
+
     def __init__(self):
-        self.client = MongoClient(MONGO_URI)
+        self.client = MongoClient(
+            MONGO_URI,
+            minPoolSize=2,
+            maxPoolSize=100,
+            maxIdleTimeMS=45000,
+            serverSelectionTimeoutMS=5000,
+            retryWrites=True,
+        )
         self.db = self.client[MONGO_DB_NAME]
+        self._settings_cache: Dict[str, Tuple[float, Any]] = {}
+        self._user_seen_at: Dict[int, float] = {}
         self._init_indexes()
 
     # ------------------------------------------------------------------
@@ -54,6 +67,8 @@ class DatabaseManager:
             ("fund_requests.transaction_id", lambda: self.db.fund_requests.create_index("transaction_id", unique=True, sparse=True)),
             ("users.verified", lambda: self.db.users.create_index("verified")),
             ("users.total_spent", lambda: self.db.users.create_index("total_spent")),
+            ("users.user_id", lambda: self.db.users.create_index("user_id")),
+            ("users.last_broadcast_status", lambda: self.db.users.create_index("last_broadcast_status")),
             ("plans.product_id", lambda: self.db.plans.create_index("product_id")),
             ("keys.plan_id/is_sold", lambda: self.db.keys.create_index([("plan_id", ASCENDING), ("is_sold", ASCENDING)])),
             ("purchases.user_id", lambda: self.db.purchases.create_index("user_id")),
@@ -90,24 +105,48 @@ class DatabaseManager:
         return [self._wrap(d) for d in cursor]
 
     # ------------------------------------------------------------------
-    # Settings (key/value)
+    # Settings (key/value with short TTL in-memory cache)
     # ------------------------------------------------------------------
+    def _ensure_caches(self):
+        if not hasattr(self, "_settings_cache"):
+            self._settings_cache = {}
+        if not hasattr(self, "_user_seen_at"):
+            self._user_seen_at = {}
+
     async def seed_default_settings(self, defaults: Dict[str, Any]):
+        self._ensure_caches()
         def _op():
             for k, v in defaults.items():
                 if not self.db.settings.find_one({"_id": k}):
                     self.db.settings.insert_one({"_id": k, "value": v})
         await asyncio.to_thread(_op)
+        self._settings_cache.clear()
 
     async def get_setting(self, key: str, default: str = "") -> str:
+        self._ensure_caches()
+        now = time.monotonic()
+        cached = self._settings_cache.get(key)
+        if cached is not None and (now - cached[0]) < self.SETTINGS_CACHE_TTL:
+            return cached[1] if cached[1] is not None else default
         def _op():
             doc = self.db.settings.find_one({"_id": key})
-            return doc["value"] if doc and doc.get("value") is not None else default
-        return await asyncio.to_thread(_op)
+            return doc["value"] if doc and doc.get("value") is not None else None
+        val = await asyncio.to_thread(_op)
+        # Only cache values that exist (so missing keys return each caller's default accurately).
+        if val is not None:
+            self._settings_cache[key] = (now, val)
+            return val
+        self._settings_cache.pop(key, None)
+        return default
 
     async def set_setting(self, key: str, value: Any):
+        self._ensure_caches()
         await asyncio.to_thread(self.db.settings.update_one,
                                 {"_id": key}, {"$set": {"value": value}}, True)
+        if value is None:
+            self._settings_cache.pop(key, None)
+        else:
+            self._settings_cache[key] = (time.monotonic(), value)
 
     # ------------------------------------------------------------------
     # Admin logs
@@ -130,6 +169,13 @@ class DatabaseManager:
     # ------------------------------------------------------------------
     async def add_user(self, user_id: int, username: str, first_name: str,
                   referrer_id: Optional[int] = None) -> bool:
+        self._ensure_caches()
+        now = time.monotonic()
+        # Avoid a blocking MongoDB write on every single button tap from active users.
+        if referrer_id is None:
+            last_seen = self._user_seen_at.get(user_id)
+            if last_seen is not None and (now - last_seen) < self.USER_SEEN_TTL:
+                return False
         def _op():
             now_iso = datetime.now().isoformat()
             result = self.db.users.update_one(
@@ -165,7 +211,11 @@ class DatabaseManager:
                     {"$inc": {"total_referrals": 1}},
                 )
             return is_new
-        return await asyncio.to_thread(_op)
+        is_new = await asyncio.to_thread(_op)
+        if len(self._user_seen_at) > 50000:
+            self._user_seen_at.clear()
+        self._user_seen_at[user_id] = time.monotonic()
+        return is_new
 
     async def get_user(self, user_id: int) -> dict:
         def _op():
@@ -197,16 +247,37 @@ class DatabaseManager:
         return await asyncio.to_thread(_op)
 
     async def record_broadcast_result(self, user_id: int, status: str, error: str = ""):
-        """Persist the latest broadcast result for delivery diagnostics."""
+        """Persist the latest broadcast result using the indexed primary key."""
+        now_iso = datetime.now().isoformat()
         await asyncio.to_thread(
             self.db.users.update_one,
-            {"$or": [{"_id": user_id}, {"user_id": user_id}]},
+            {"_id": user_id},
             {"$set": {
                 "last_broadcast_status": status,
                 "last_broadcast_error": error[:500],
-                "last_broadcast_at": datetime.now().isoformat(),
+                "last_broadcast_at": now_iso,
             }},
         )
+
+    async def bulk_record_broadcast_results(self, results: List[Tuple[int, str, str]]):
+        """Batch-persist broadcast diagnostics in one fast unordered bulk_write."""
+        if not results:
+            return
+        now_iso = datetime.now().isoformat()
+        ops = [
+            UpdateOne(
+                {"_id": uid},
+                {"$set": {
+                    "last_broadcast_status": status,
+                    "last_broadcast_error": (err or "")[:500],
+                    "last_broadcast_at": now_iso,
+                }},
+            )
+            for uid, status, err in results
+        ]
+        def _op():
+            self.db.users.bulk_write(ops, ordered=False)
+        await asyncio.to_thread(_op)
 
     # ------------------------------------------------------------------
     # Staff / Sub-Admins
