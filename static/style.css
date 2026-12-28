@@ -532,6 +532,16 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   overflow: hidden;
   flex-shrink: 0;
 }
+.row-icon.row-icon-emoji {
+  background: linear-gradient(155deg, #212c3c 0%, #171f2a 100%);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+.row-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
 .row-icon.icon-sm {
   width: 38px;
   height: 38px;

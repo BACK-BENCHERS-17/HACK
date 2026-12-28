@@ -135,19 +135,30 @@ def _clean_html_to_text(raw: Any) -> str:
 def _make_short_preview(raw: Any, prod_name: str = "") -> str:
     """Create a clean 1-2 line card preview without divider lines or redundant titles."""
     plain = _clean_html_to_text(raw)
-    name_low = (prod_name or "").strip().lower()
+    name_norm = re.sub(r"[\W_]+", "", (prod_name or "").lower())
     lines = []
     for ln in plain.splitlines():
         clean = re.sub(r"\s+", " ", ln).strip()
         if not clean:
             continue
-        low = clean.lower()
-        # Skip pure decorative divider/symbol lines or exact repeated title brackets
-        if len(re.sub(r"[\W_]+", "", clean)) < 3:
+        # Strip leading decorative emojis/symbols before checking for duplicate titles
+        stripped = re.sub(r"^[^\w\d]+", "", clean).strip()
+        stripped_norm = re.sub(r"[\W_]+", "", stripped.lower())
+        if len(stripped_norm) < 3:
             continue
-        if name_low and low.startswith(name_low) and "[" in clean and "]" in clean:
+        if name_norm and (
+            stripped_norm == name_norm
+            or (stripped_norm.startswith(name_norm) and len(stripped_norm) <= len(name_norm) + 14)
+        ):
             continue
-        lines.append(clean)
+        if re.search(r"\[\s*(non[- ]?root|root|ios|pc)\s*\]", clean, flags=re.I) and len(clean) < 60:
+            continue
+        # Remove scattered emoji characters from compact row subtitle so text reads crisply
+        text_only = re.sub(r"[^\x20-\x7E\u0900-\u097F₹•·–—]+", " ", clean)
+        text_only = re.sub(r"\s+", " ", text_only).strip(" ·•-")
+        if len(re.sub(r"[\W_]+", "", text_only)) < 3:
+            continue
+        lines.append(text_only)
         if len(" · ".join(lines)) >= 110:
             break
     joined = " · ".join(lines) if lines else plain.replace("\n", " ")

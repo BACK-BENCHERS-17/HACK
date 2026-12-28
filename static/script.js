@@ -612,7 +612,7 @@
 
   function spotlightCardHtml(p, i) {
     const inStock = p.total_stock > 0;
-    const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "TBA";
+    const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "Soon";
     const mediaHtml = p.media_url && p.media_type !== "link"
       ? renderMediaEl(p.media_url, p.media_type, "", { alt: p.name })
       : `<div class="spot-center-ce">${productCe(p, "tg-ce-banner")}</div>`;
@@ -637,18 +637,17 @@
 
   function productRowHtml(p, i) {
     const inStock = p.total_stock > 0;
-    const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "TBA";
-    const iconInner = p.media_url && p.media_type !== "link"
-      ? renderMediaEl(p.media_url, p.media_type, "", { alt: p.name })
-      : productCe(p, "tg-ce-lg");
+    const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "";
+    const priceBadge = priceText
+      ? `<span class="row-price">${esc(priceText)}</span>`
+      : `<span class="badge badge-soft">Soon</span>`;
 
     return `
       <button class="list-row anim-item" style="--i:${i}" data-open-product="${p.id}" type="button">
-        <div class="row-icon">${iconInner}</div>
+        <div class="row-icon row-icon-emoji">${productCe(p, "tg-ce-lg")}</div>
         <div class="row-main">
           <div class="row-title">
-            ${p.media_url ? productCe(p, "tg-ce-sm") : ""}
-            <span>${esc(p.name)}</span>
+            <span class="row-title-text">${esc(p.name)}</span>
           </div>
           <div class="row-sub">${esc(p.description_text || p.type_label)}</div>
           <div class="row-meta-inline">
@@ -657,15 +656,14 @@
           </div>
         </div>
         <div class="row-right">
-          <span class="row-price">${esc(priceText)}</span>
-          ${CHEVRON_SVG}
+          ${priceBadge}
         </div>
       </button>`;
   }
 
   function productCardHtml(p, i) {
     const inStock = p.total_stock > 0;
-    const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "TBA";
+    const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "Soon";
     const mediaHtml = p.media_url && p.media_type !== "link"
       ? renderMediaEl(p.media_url, p.media_type, "", { alt: p.name })
       : `<div class="banner-center-emoji">${productCe(p, "tg-ce-banner")}</div>`;
