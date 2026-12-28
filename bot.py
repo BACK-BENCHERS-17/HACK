@@ -1606,6 +1606,52 @@ async def _close_razorpay_qr_best_effort(order_id, key_id, key_secret):
         logger.warning("Closing unsent Razorpay QR failed (%s).", type(exc).__name__)
 
 
+async def _build_qr_caption(
+    *,
+    order_type: str,
+    amount: float,
+    order_id: str,
+    plan_id: int | None = None,
+    expires_text: str = "15 min",
+) -> str:
+    amt_label = f"₹{int(amount)}" if float(amount).is_integer() else f"₹{amount:.2f}"
+    if order_type == "FUND":
+        return (
+            f"<blockquote><b>SCAN &amp; PAY — {amt_label}</b></blockquote>\n\n"
+            f"<b>Purpose:</b> Wallet Balance Top-Up\n"
+            f"<b>Credit:</b> Instant after payment\n"
+            f"<b>Expires:</b> {html.escape(expires_text)}\n"
+            f"<b>Order ID:</b> <code>{html.escape(order_id)}</code>\n\n"
+            f"<i>1. Scan the QR above with any UPI app (GPay / PhonePe / Paytm / FamPay).</i>\n"
+            f"<i>2. Pay exact amount <b>{amt_label}</b>, then tap <b>I'VE PAID</b> below.</i>"
+        )
+    prod_label = "Panel License Key"
+    if plan_id is not None:
+        try:
+            pl = await db.get_plan(plan_id)
+            if pl:
+                pname = str(pl.get("product_name") or "").strip()
+                dur = str(pl.get("duration") or "").strip()
+                if pname and dur:
+                    prod_label = f"{pname} ({dur})"
+                elif pname:
+                    prod_label = pname
+                elif dur:
+                    prod_label = f"License Key ({dur})"
+        except Exception:
+            pass
+    return (
+        f"<blockquote><b>SCAN &amp; PAY — {amt_label}</b></blockquote>\n\n"
+        f"<b>Order:</b> {html.escape(prod_label)}\n"
+        f"<b>Purpose:</b> License Key Purchase\n"
+        f"<b>Delivery:</b> Instant after payment\n"
+        f"<b>Expires:</b> {html.escape(expires_text)}\n"
+        f"<b>Order ID:</b> <code>{html.escape(order_id)}</code>\n\n"
+        f"<i>1. Scan the QR above with any UPI app (GPay / PhonePe / Paytm / FamPay).</i>\n"
+        f"<i>2. Pay exact amount <b>{amt_label}</b>, then tap <b>I'VE PAID</b> below.</i>"
+    )
+
+
 async def _send_razorpay_qr(context, *, user_id, amount_paise, plan_id, order_type):
     settings = await _payment_settings()
     if settings["razorpay_credentials_error"]:
@@ -1646,10 +1692,12 @@ async def _send_razorpay_qr(context, *, user_id, amount_paise, plan_id, order_ty
     amount = amount_paise / 100
     qr_photo = io.BytesIO(qr["image"])
     qr_photo.name = f"{order_id}.png"
-    amt_label = f"₹{int(amount)}" if float(amount).is_integer() else f"₹{amount:.2f}"
-    caption = (
-        f"<b>SCAN &amp; PAY {amt_label}</b> · <i>15 min</i>\n"
-        f"<code>{html.escape(order_id)}</code>"
+    caption = await _build_qr_caption(
+        order_type=order_type,
+        amount=amount,
+        order_id=order_id,
+        plan_id=plan_id,
+        expires_text="15 min",
     )
     if order_type == "FUND":
         cancel_callback = "user_main"
@@ -2786,13 +2834,15 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                             pass
                         raise RuntimeError("The payment order could not be saved.")
 
-                    # Pure QR image (no Razorpay/brand poster) with clean short caption
+                    # Pure QR image (no Razorpay/brand poster) with complete payment description
                     qr_photo = io.BytesIO(order.qr_image)
                     qr_photo.name = f"{order_id}.png"
-                    amt_label = f"₹{int(price_inr)}" if float(price_inr).is_integer() else f"₹{price_inr:.2f}"
-                    caption = (
-                        f"<b>SCAN &amp; PAY {amt_label}</b> · <i>Exp {expires_at}</i>\n"
-                        f"<code>{order_id}</code>"
+                    caption = await _build_qr_caption(
+                        order_type="PRODUCT",
+                        amount=price_inr,
+                        order_id=order_id,
+                        plan_id=plan_id,
+                        expires_text=expires_at,
                     )
                     buttons = [
                         [InlineKeyboardButton("I'VE PAID", callback_data=f"verify_pay_{order_id}", icon_custom_emoji_id=EMOJIS["success"][1], style="success")],
@@ -4798,10 +4848,12 @@ async def _process_add_fund(update: Update, context: ContextTypes.DEFAULT_TYPE, 
 
             qr_photo = io.BytesIO(order.qr_image)
             qr_photo.name = f"{order_id}.png"
-            amt_label = f"₹{int(amt)}" if float(amt).is_integer() else f"₹{amt:.2f}"
-            caption = (
-                f"<b>SCAN &amp; PAY {amt_label}</b> · <i>Exp {expires_at}</i>\n"
-                f"<code>{order_id}</code>"
+            caption = await _build_qr_caption(
+                order_type="FUND",
+                amount=amt,
+                order_id=order_id,
+                plan_id=None,
+                expires_text=expires_at,
             )
             buttons = [
                 [InlineKeyboardButton("I'VE PAID", callback_data=f"verify_pay_{order_id}", icon_custom_emoji_id=EMOJIS["success"][1], style="success")],

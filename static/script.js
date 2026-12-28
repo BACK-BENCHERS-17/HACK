@@ -1304,19 +1304,32 @@
     state.activeOrder = order;
     stopQrTimer();
     const upi = safeUrl(order.upi_uri);
+    const isFund = String(order.order_type || "").toUpperCase() === "FUND";
+    const purposeText = isFund ? "Wallet Balance Top-Up" : "License Key Purchase";
+    const forText = order.label || (isFund ? "Wallet Top-Up" : "Store Panel Key");
+    const deliveryText = isFund ? "Added instantly to wallet" : "Key delivered instantly";
     openSheet({
       title: "Scan & Pay QR",
       bodyHtml: `
         <div class="qr-wrap">
-          <div class="qr-frame" style="margin:4px 0 14px;">
-            <img src="data:image/png;base64,${esc(order.qr_image_b64)}" alt="UPI QR Code" style="width:248px;height:248px;" />
+          <div class="qr-frame" style="margin:4px 0 12px;">
+            <img src="data:image/png;base64,${esc(order.qr_image_b64)}" alt="UPI QR Code" style="width:240px;height:240px;" />
           </div>
-          <div class="qr-timer" style="margin-bottom:6px;">
+          <div class="qr-timer" style="margin-bottom:10px;">
             <strong class="num" style="color:var(--text);">${esc(fmtInr(order.amount_paise))}</strong>
             <span>·</span>
             <span id="qr-countdown">15:00</span>
           </div>
-          <div id="qr-status-msg" class="muted"></div>
+          <div class="qr-detail-card">
+            <div class="qr-detail-row"><span>For</span><strong>${esc(forText)}</strong></div>
+            <div class="qr-detail-row"><span>Purpose</span><span>${esc(purposeText)}</span></div>
+            <div class="qr-detail-row"><span>Delivery</span><span>${esc(deliveryText)}</span></div>
+            <div class="qr-detail-row"><span>Order ID</span><code>${esc(order.order_id)}</code></div>
+          </div>
+          <p class="muted" style="margin:10px 0 0;font-size:12.5px;line-height:1.45;">
+            Scan with any UPI app (GPay, PhonePe, Paytm, FamPay), pay exact amount <strong>${esc(fmtInr(order.amount_paise))}</strong>, then tap <strong>I've Paid · Verify</strong>.
+          </p>
+          <div id="qr-status-msg" class="muted" style="margin-top:6px;"></div>
         </div>`,
       footerHtml: `
         <button class="btn btn-primary btn-block" id="verify-qr-btn" data-verify-order="${esc(order.order_id)}" type="button">I've Paid · Verify</button>
