@@ -1109,6 +1109,22 @@ def handle_http_request(
                 if isinstance(v, (list, tuple)) and len(v) >= 2 and _EMOJI_ID_RE.match(str(v[1]))
             }
 
+            preload_ids: List[str] = []
+            for key in ("store", "fire", "sparkle", "shield", "mobile", "apple", "globe",
+                        "game", "stock", "rocket", "disk", "contact", "money", "promo",
+                        "gift", "trophy", "chat", "key", "admin", "success", "time", "search", "session"):
+                info = custom_emojis_map.get(key)
+                if info and info.get("id"):
+                    preload_ids.append(info["id"])
+            try:
+                for p in mongo_db.products.find({"is_active": 1}, {"emoji_id": 1}):
+                    eid = str(p.get("emoji_id") or "").strip()
+                    if _EMOJI_ID_RE.match(eid):
+                        preload_ids.append(eid)
+            except Exception:
+                pass
+            preload_ids = list(dict.fromkeys(preload_ids))[:48]
+
             _json_response(handler, 200, {
                 "ok": True,
                 "brand_name": brand or "Hack Store",
@@ -1127,6 +1143,7 @@ def handle_http_request(
                 "bot_username": bot_uname,
                 "mini_app_url": _mini_app_direct_url(bot_uname),
                 "custom_emojis": custom_emojis_map,
+                "preload_emoji_ids": preload_ids,
                 "stats": {
                     "users": users_cnt,
                     "products": prods_cnt,

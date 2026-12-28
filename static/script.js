@@ -15,8 +15,8 @@
   function applyTgChrome() {
     if (!tg) return;
     try {
-      const hdr = getComputedStyle(document.documentElement).getPropertyValue("--header-bg").trim() || "#17212b";
-      const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim() || "#111820";
+      const hdr = "#10151d";
+      const bg = "#0c1016";
       if (tgSupports("6.1") && tg.setHeaderColor) tg.setHeaderColor(hdr);
       if (tgSupports("6.1") && tg.setBackgroundColor) tg.setBackgroundColor(bg);
       if (tgSupports("7.10") && tg.setBottomBarColor) tg.setBottomBarColor(hdr);
@@ -58,6 +58,7 @@
   };
 
   const CHEVRON_SVG = `<svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>`;
+  const CHECK_SVG = `<svg class="check-svg" viewBox="0 0 56 56" aria-hidden="true"><circle class="check-circle" cx="28" cy="28" r="25"/><path class="check-mark" d="M17 29l7 7 15-16"/></svg>`;
 
   const $ = (id) => document.getElementById(id);
 
@@ -89,7 +90,7 @@
   }
 
   // Ensure FULL lottie.min.js is loaded (supports masks/mattes/expressions used by Telegram .tgs emojis)
-  function ensureLottieLoaded(timeoutMs = 5000) {
+  function ensureLottieLoaded(timeoutMs = 6000) {
     if (window.lottie && typeof window.lottie.loadAnimation === "function") {
       return Promise.resolve(true);
     }
@@ -98,13 +99,12 @@
     lottieReadyPromise = new Promise((resolve) => {
       const start = Date.now();
       let injectedFallback = false;
-
       const check = () => {
         if (window.lottie && typeof window.lottie.loadAnimation === "function") {
           return resolve(true);
         }
         const elapsed = Date.now() - start;
-        if (!injectedFallback && elapsed > 1400) {
+        if (!injectedFallback && elapsed > 1200) {
           injectedFallback = true;
           const s = document.createElement("script");
           s.src = "https://cdn.jsdelivr.net/npm/lottie-web@5.12.2/build/player/lottie.min.js";
@@ -115,18 +115,19 @@
           lottieReadyPromise = null;
           return resolve(false);
         }
-        setTimeout(check, 80);
+        setTimeout(check, 60);
       };
       check();
     });
     return lottieReadyPromise;
   }
 
+  // NO normal Unicode emoji rendered up front! Shows clean shimmer box until real Telegram custom emoji loads.
   function ceHtml(id, fallback = "✨", sizeCls = "") {
     const cleanId = String(id || "").trim();
     const fb = esc(fallback || "✨");
     if (/^\d{5,24}$/.test(cleanId)) {
-      return `<span class="tg-ce ${sizeCls}" data-emoji-id="${cleanId}" data-fallback="${fb}" aria-hidden="true">${fb}</span>`;
+      return `<span class="tg-ce tg-ce-loading ${sizeCls}" data-emoji-id="${cleanId}" data-fallback="${fb}" aria-hidden="true"></span>`;
     }
     return `<span class="tg-ce ${sizeCls}" aria-hidden="true">${fb}</span>`;
   }
@@ -182,11 +183,27 @@
     return promise;
   }
 
+  function showEmojiFallback(el) {
+    if (!el || el.dataset.ceLoaded === "1") return;
+    el.classList.remove("tg-ce-loading");
+    el.textContent = el.dataset.fallback || "";
+    el.dataset.ceLoaded = "1";
+  }
+
   async function renderAssetInto(el, asset) {
-    if (!el || !asset || el.dataset.ceLoaded === "1") return;
+    if (!el || el.dataset.ceLoaded === "1") return;
+    if (!asset) {
+      showEmojiFallback(el);
+      return;
+    }
     if (asset.format === "tgs" && asset.json) {
       const ok = await ensureLottieLoaded();
-      if (!ok || !document.body.contains(el) || el.dataset.ceLoaded === "1") return;
+      if (!document.body.contains(el) || el.dataset.ceLoaded === "1") return;
+      if (!ok) {
+        showEmojiFallback(el);
+        return;
+      }
+      el.classList.remove("tg-ce-loading");
       el.textContent = "";
       el.dataset.ceLoaded = "1";
       try {
@@ -201,14 +218,16 @@
             progressiveLoad: true,
           },
         });
+        el.classList.add("tg-ce-ready");
         activeLottieInstances.push(anim);
       } catch (_) {
         el.dataset.ceLoaded = "";
-        el.textContent = el.dataset.fallback || "✨";
+        showEmojiFallback(el);
       }
       return;
     }
     if (asset.format === "webm" && asset.url) {
+      el.classList.remove("tg-ce-loading");
       el.textContent = "";
       const v = document.createElement("video");
       v.src = asset.url;
@@ -221,16 +240,19 @@
       v.setAttribute("aria-hidden", "true");
       v.play().catch(() => {});
       el.appendChild(v);
+      el.classList.add("tg-ce-ready");
       el.dataset.ceLoaded = "1";
       return;
     }
     if (asset.format === "img" && asset.url) {
+      el.classList.remove("tg-ce-loading");
       el.textContent = "";
       const img = document.createElement("img");
       img.src = asset.url;
       img.alt = "";
       img.decoding = "async";
       el.appendChild(img);
+      el.classList.add("tg-ce-ready");
       el.dataset.ceLoaded = "1";
     }
   }
@@ -246,6 +268,20 @@
     }
   }
 
+  async function preloadCustomEmojis(ids) {
+    const clean = Array.from(new Set((ids || []).filter((id) => /^\d{5,24}$/.test(String(id))))).slice(0, 48);
+    if (!clean.length) return;
+    ensureLottieLoaded();
+    try {
+      await fetch("/api/custom-emojis/manifest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: clean }),
+      });
+    } catch (_) {}
+    await Promise.all(clean.map((eid) => fetchEmojiAsset(eid)));
+  }
+
   async function hydrateCustomEmojis(rootEl = document) {
     const nodes = Array.from(rootEl.querySelectorAll(".tg-ce[data-emoji-id]:not([data-ce-loaded])"));
     if (!nodes.length) return;
@@ -253,7 +289,6 @@
     const uniqueIds = Array.from(new Set(nodes.map((n) => n.dataset.emojiId).filter(Boolean)));
     const uncached = uniqueIds.filter((id) => !emojiAssetCache.has(id) && !emojiInflight.has(id));
 
-    // Warm up the server cache in parallel (1 Telegram call + 8 workers)
     if (uncached.length > 0) {
       try {
         await fetch("/api/custom-emojis/manifest", {
@@ -267,7 +302,6 @@
     await Promise.all(
       uniqueIds.map(async (eid) => {
         const asset = await fetchEmojiAsset(eid);
-        if (!asset) return;
         const targets = nodes.filter(
           (n) => n.dataset.emojiId === eid && document.body.contains(n) && !n.dataset.ceLoaded
         );
@@ -529,7 +563,10 @@
       }
       if (!initData) {
         $("browser-banner").classList.remove("hidden");
-        const directUrl = safeUrl(b.mini_app_url || (b.bot_username ? `https://t.me/${b.bot_username}/app` : "https://t.me/IRFAN_PANEL_STORE_BOT/app"));
+        const directUrl = safeUrl(
+          b.mini_app_url
+          || (b.bot_username ? `https://t.me/${b.bot_username}/app` : "https://t.me/IRFAN_PANEL_STORE_BOT/app")
+        );
         if (directUrl) {
           const link = $("open-bot-link");
           link.href = directUrl;
@@ -551,7 +588,34 @@
     window.scrollTo({ top: 0 });
   }
 
-  function productRowHtml(p) {
+  function spotlightCardHtml(p, i) {
+    const inStock = p.total_stock > 0;
+    const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "TBA";
+    const mediaHtml = p.media_url
+      ? (p.media_type === "video"
+          ? `<video src="${esc(safeUrl(p.media_url))}" muted loop playsinline autoplay></video>`
+          : `<img src="${esc(safeUrl(p.media_url))}" alt="${esc(p.name)}" loading="lazy" />`)
+      : `<div class="spot-center-ce">${productCe(p, "tg-ce-banner")}</div>`;
+    return `
+      <div class="spotlight-card anim-item" style="--i:${i}" data-open-product="${p.id}" role="button" tabindex="0">
+        <div class="spot-media">
+          ${mediaHtml}
+          <div class="spot-badges">
+            <span class="badge badge-dark">${esc(p.type_label)}</span>
+            <span class="badge ${inStock ? "badge-in" : "badge-out"}">${inStock ? `${p.total_stock} left` : "Out"}</span>
+          </div>
+        </div>
+        <div class="spot-body">
+          <div class="spot-info">
+            <div class="spot-title">${p.media_url ? productCe(p, "tg-ce-sm") : ""}<span>${esc(p.name)}</span></div>
+            <div class="spot-sub">${esc(p.description_text || `${p.plans.length} plans available`)}</div>
+          </div>
+          <span class="spot-price">${esc(priceText)}</span>
+        </div>
+      </div>`;
+  }
+
+  function productRowHtml(p, i) {
     const inStock = p.total_stock > 0;
     const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "TBA";
     const iconInner = p.media_url
@@ -561,7 +625,7 @@
       : productCe(p, "tg-ce-lg");
 
     return `
-      <button class="list-row" data-open-product="${p.id}" type="button">
+      <button class="list-row anim-item" style="--i:${i}" data-open-product="${p.id}" type="button">
         <div class="row-icon">${iconInner}</div>
         <div class="row-main">
           <div class="row-title">
@@ -570,17 +634,18 @@
           </div>
           <div class="row-sub">${esc(p.description_text || p.type_label)}</div>
           <div class="row-meta-inline">
-            <span class="badge ${inStock ? "badge-in" : "badge-out"}">${inStock ? `${p.total_stock} left` : "Out"}</span>
+            <span class="badge ${inStock ? "badge-in" : "badge-out"}">${inStock ? `${p.total_stock} ready` : "Out"}</span>
             <span>${esc(p.type_label)}</span>
           </div>
         </div>
         <div class="row-right">
           <span class="row-price">${esc(priceText)}</span>
+          ${CHEVRON_SVG}
         </div>
       </button>`;
   }
 
-  function productCardHtml(p) {
+  function productCardHtml(p, i) {
     const inStock = p.total_stock > 0;
     const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "TBA";
     const mediaHtml = p.media_url
@@ -590,7 +655,7 @@
       : `<div class="banner-center-emoji">${productCe(p, "tg-ce-banner")}</div>`;
 
     return `
-      <article class="product-card" data-open-product="${p.id}">
+      <article class="product-card anim-item" style="--i:${i}" data-open-product="${p.id}">
         <div class="product-banner">
           ${mediaHtml}
           <div class="banner-overlay-badges">
@@ -641,7 +706,9 @@
   function renderHome() {
     const b = state.bootstrap || {};
     const stats = b.stats || { users: 0, products: 0, available_keys: 0 };
-    const featured = (state.allProducts.length ? state.allProducts : state.products).slice(0, 6);
+    const pool = state.allProducts.length ? state.allProducts : state.products;
+    const spotlight = pool.slice(0, 5);
+    const listItems = pool.slice(0, 6);
 
     return `
       <div class="search-box">
@@ -651,19 +718,24 @@
 
       ${categoryPillsHtml("all", true)}
 
-      <div class="summary-strip">
-        <div class="summary-info">
-          <div class="summary-title">${uiCe("store", "🏪", "tg-ce-sm")} ${esc(b.brand_name || "Hack Store")}</div>
-          <div class="summary-sub num">${Number(stats.products || 0)} panels · ${Number(stats.available_keys || 0)} keys ready · ${Number(stats.users || 0)} users</div>
+      ${spotlight.length ? `
+        <div class="section-head" style="margin-top:4px;">
+          <h2 class="section-label">${uiCe("fire", "🔥", "tg-ce-sm")} Featured</h2>
+          <button class="section-link" data-action="go-store" type="button">See all</button>
         </div>
-        ${b.setup_video_url || b.how_to_video ? `<button class="btn btn-secondary btn-sm" data-action="open-setup" type="button">Setup Video</button>` : ""}
+        <div class="spotlight-track">${spotlight.map(spotlightCardHtml).join("")}</div>` : ""}
+
+      <div class="live-strip anim-item" style="--i:1">
+        <div class="live-stat"><strong class="num">${Number(stats.products || 0)}</strong><span>Panels</span></div>
+        <div class="live-stat"><strong class="num">${Number(stats.available_keys || 0)}</strong><span>Keys Ready</span></div>
+        <div class="live-stat"><strong class="num">${Number(stats.users || 0)}</strong><span>Members</span></div>
       </div>
 
       <div class="section-head">
-        <h2 class="section-label">Panels</h2>
-        <button class="section-link" data-action="go-store" type="button">See all</button>
+        <h2 class="section-label">${uiCe("game", "🎮", "tg-ce-sm")} All Panels</h2>
+        <button class="section-link" data-action="go-store" type="button">Browse</button>
       </div>
-      ${featured.length ? `<div class="group-card">${featured.map(productRowHtml).join("")}</div>` : `
+      ${listItems.length ? `<div class="group-card">${listItems.map(productRowHtml).join("")}</div>` : `
         <div class="empty-state">
           <div class="empty-icon">${uiCe("stock", "📦", "tg-ce-xl")}</div>
           <h3>No panels yet</h3>
@@ -671,14 +743,14 @@
         </div>`}
 
       <div class="section-head">
-        <h2 class="section-label">Quick Access</h2>
+        <h2 class="section-label">${uiCe("sparkle", "✨", "tg-ce-sm")} Quick Access</h2>
       </div>
-      <div class="group-card">
+      <div class="group-card anim-item" style="--i:2">
         <button class="list-row" data-action="open-stock" type="button">
           <div class="row-icon icon-sm">${uiCe("stock", "📦", "tg-ce-md")}</div>
           <div class="row-main">
             <div class="row-title">Live Stock</div>
-            <div class="row-sub">Check available keys by plan</div>
+            <div class="row-sub">Available keys across every plan</div>
           </div>
           ${CHEVRON_SVG}
         </button>
@@ -686,7 +758,7 @@
           <div class="row-icon icon-sm">${uiCe("rocket", "🚀", "tg-ce-md")}</div>
           <div class="row-main">
             <div class="row-title">Setup Guide</div>
-            <div class="row-sub">How to install &amp; activate</div>
+            <div class="row-sub">Watch video &amp; channel tutorial</div>
           </div>
           ${CHEVRON_SVG}
         </button>
@@ -748,17 +820,17 @@
     const now = Date.now();
     return `
       <div class="section-head" style="margin-top:2px;">
-        <h2 class="section-label">My Keys (${state.keysTotal})</h2>
+        <h2 class="section-label">${uiCe("key", "🔓", "tg-ce-sm")} My Keys (${state.keysTotal})</h2>
         <button class="section-link" data-action="refresh-keys" type="button">Refresh</button>
       </div>
-      ${state.keys.map((k) => {
+      ${state.keys.map((k, i) => {
         const expTime = k.expiry_date ? new Date(k.expiry_date).getTime() : 0;
         const active = !expTime || expTime > now;
         return `
-          <div class="card">
+          <div class="card anim-item" style="--i:${i}">
             <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:9px;">
               <div>
-                <div style="font-weight:600;font-size:15.5px;">${esc(k.name)}</div>
+                <div style="font-weight:700;font-size:15.5px;">${esc(k.name)}</div>
                 <div class="muted">${esc(k.duration || "License Key")}</div>
               </div>
               <span class="badge ${active ? "badge-in" : "badge-out"}">${active ? "Active" : "Expired"}</span>
@@ -780,13 +852,13 @@
     const gw = state.bootstrap && state.bootstrap.payment_gateway === "razorpay" ? "Razorpay UPI QR" : "UPI QR";
     const presets = [100, 200, 500, 1000];
     return `
-      <section class="wallet-card">
+      <section class="wallet-card anim-item" style="--i:0">
         <div class="wallet-label">Wallet Balance</div>
         <div class="wallet-amount">${esc(fmtInr(bal))}</div>
         <div class="wallet-sub">Instant checkout · ${esc(gw)}</div>
       </section>
 
-      <div class="card">
+      <div class="card anim-item" style="--i:1">
         <h3 class="card-title">${uiCe("money", "💰", "tg-ce-sm")} Add Balance</h3>
         <div class="amount-grid">
           ${presets.map((amt) => `
@@ -801,7 +873,7 @@
         </button>
       </div>
 
-      <div class="card">
+      <div class="card anim-item" style="--i:2">
         <h3 class="card-title">${uiCe("promo", "🎟", "tg-ce-sm")} Promo Code</h3>
         <div class="input-row">
           <input id="promo-input" class="field-input" type="text" autocomplete="off" autocapitalize="characters" placeholder="Enter code" maxlength="64" style="text-transform:uppercase;" aria-label="Promo code" />
@@ -810,7 +882,7 @@
       </div>
 
       ${state.me && state.me.is_reseller ? `
-        <div class="card">
+        <div class="card anim-item" style="--i:3">
           <div style="display:flex;justify-content:space-between;align-items:center;">
             <strong style="display:inline-flex;align-items:center;gap:6px;">${uiCe("admin", "👑", "tg-ce-sm")} Reseller Discount</strong>
             <span class="badge badge-gold">${esc(state.me.reseller_discount)}% OFF</span>
@@ -826,7 +898,7 @@
       ? `<img src="${esc(safeUrl(me.photo_url))}" alt="Avatar" />`
       : esc(initials);
     return `
-      <section class="profile-head">
+      <section class="profile-head anim-item" style="--i:0">
         <div class="avatar">${avatarHtml}</div>
         <div style="min-width:0;flex:1;">
           <div class="profile-name">${esc(me ? me.first_name : "Guest")}</div>
@@ -840,14 +912,14 @@
       </section>
 
       ${me ? `
-        <div class="stats-row">
+        <div class="stats-row anim-item" style="--i:1">
           <div class="stat-cell"><span class="stat-val">${esc(fmtInr(me.total_spent_paise))}</span><span class="stat-lbl">Total Spent</span></div>
           <div class="stat-cell"><span class="stat-val">${Number(me.keys_count || 0)}</span><span class="stat-lbl">Keys Owned</span></div>
           <div class="stat-cell"><span class="stat-val">${Number(me.total_referrals || 0)}</span><span class="stat-lbl">Referrals</span></div>
           <div class="stat-cell"><span class="stat-val">${esc(fmtInr(me.referral_earnings_paise))}</span><span class="stat-lbl">Referral Earned</span></div>
         </div>
         ${me.referral_link ? `
-          <div class="card">
+          <div class="card anim-item" style="--i:2">
             <h3 class="card-title">${uiCe("gift", "🎁", "tg-ce-sm")} Referral Link</h3>
             <div class="key-code-box" style="margin-bottom:10px;">
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(me.referral_link)}</span>
@@ -858,7 +930,7 @@
             </div>
           </div>` : ""}` : ""}
 
-      <div class="card">
+      <div class="card anim-item" style="--i:3">
         <h3 class="card-title">${uiCe("trophy", "🏆", "tg-ce-sm")} Top Buyers</h3>
         ${state.leaderboard.length ? state.leaderboard.slice(0, 5).map((u) => `
           <div class="leader-row">
@@ -870,7 +942,7 @@
           </div>`).join("") : `<p class="muted" style="margin:0;">No purchases yet.</p>`}
       </div>
 
-      <div class="card">
+      <div class="card anim-item" style="--i:4">
         <h3 class="card-title">${uiCe("chat", "💬", "tg-ce-sm")} Support Ticket</h3>
         <textarea id="ticket-msg" class="field-textarea" placeholder="Write your message or order ID…" maxlength="1500" aria-label="Support message"></textarea>
         <div class="row-actions" style="margin-top:9px;">
@@ -895,6 +967,10 @@
     updateHeader();
     const container = $("view-container");
     cleanupLottie(container);
+    container.classList.remove("tab-enter");
+    void container.offsetWidth; // trigger smooth CSS tab transition
+    container.classList.add("tab-enter");
+
     if (state.tab === "home") container.innerHTML = renderHome();
     else if (state.tab === "store") container.innerHTML = renderStore();
     else if (state.tab === "keys") container.innerHTML = renderKeys();
@@ -1045,7 +1121,7 @@
       titleHtml: `${uiCe("success", "✅", "tg-ce-md")}<span>Key Delivered</span>`,
       bodyHtml: `
         <div style="text-align:center;margin-bottom:14px;">
-          <div style="display:flex;justify-content:center;margin-bottom:8px;">${uiCe("success", "✅", "tg-ce-xl")}</div>
+          ${CHECK_SVG}
           <div style="font-size:17px;font-weight:700;">${esc(data.product || "Panel")}</div>
           <div class="muted">${esc(data.duration || "")} · Expires ${esc(fmtDate(data.expiry))}</div>
         </div>
@@ -1230,7 +1306,7 @@
       return;
     }
 
-    const target = e.target.closest("button, article, div[data-select-plan], div[data-action]");
+    const target = e.target.closest("button, article, div[data-select-plan], div[data-action], div[data-open-product]");
     if (!target) {
       if (e.target.id === "sheet-backdrop") closeSheet();
       return;
@@ -1369,6 +1445,11 @@
   async function loadBootstrap() {
     state.bootstrap = await api("/api/bootstrap");
     state.customEmojis = (state.bootstrap && state.bootstrap.custom_emojis) || {};
+    const preloadIds = (state.bootstrap && state.bootstrap.preload_emoji_ids) || [];
+    if (preloadIds.length) {
+      // Preload in parallel immediately so custom emojis pop in straight away without normal emoji flash
+      preloadCustomEmojis(preloadIds).catch(() => {});
+    }
   }
   async function loadProducts(signal = undefined) {
     const qs = new URLSearchParams();
@@ -1423,6 +1504,7 @@
 
   async function boot() {
     syncOfflineBanner();
+    ensureLottieLoaded();
     try {
       await Promise.all([
         loadBootstrap(),
