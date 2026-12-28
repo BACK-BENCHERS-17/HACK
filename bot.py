@@ -32,6 +32,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from pymongo import ReturnDocument, timeout as mongo_timeout
 from pymongo.errors import DuplicateKeyError, PyMongoError
 import razorpay_checkout
+import panel_api_client
 
 from telegram import (
     Update,
@@ -331,6 +332,206 @@ def _get_pm_sync_for_api(settings: dict):
         return None
 
 
+def _panel_api_settings_sync() -> dict:
+    """Sync loader for encrypted Panel API (AnixMods) credentials + env fallback."""
+    doc = db.db.settings.find_one({"_id": "panel_api_credentials"})
+    stored = doc.get("value") if doc and isinstance(doc.get("value"), dict) else None
+    base_url = panel_api_client.normalize_base_url(
+        (stored or {}).get("base_url") or os.getenv("PANEL_API_BASE", "")
+    )
+    api_key = ""
+    err = ""
+    if stored is None:
+        api_key = os.getenv("PANEL_API_KEY", "").strip()
+    else:
+        try:
+            enc = stored.get("api_key_enc")
+            if enc:
+                api_key = _payment_cipher().decrypt(enc.encode()).decode().strip()
+        except (InvalidToken, KeyError, TypeError, AttributeError, ValueError):
+            api_key = ""
+            err = "Saved Panel API key could not be decrypted. Reconnect it."
+    return {"base_url": base_url, "api_key": api_key, "error": err}
+
+
+async def _panel_api_settings() -> dict:
+    stored = await db.get_setting("panel_api_credentials", None)
+    base_url = panel_api_client.normalize_base_url(
+        (stored.get("base_url") if isinstance(stored, dict) else None)
+        or os.getenv("PANEL_API_BASE", "")
+    )
+    api_key = ""
+    err = ""
+    if not isinstance(stored, dict):
+        api_key = os.getenv("PANEL_API_KEY", "").strip()
+    else:
+        try:
+            enc = stored.get("api_key_enc")
+            if enc:
+                api_key = _payment_cipher().decrypt(enc.encode()).decode().strip()
+        except (InvalidToken, KeyError, TypeError, AttributeError, ValueError):
+            api_key = ""
+            err = "Saved Panel API key could not be decrypted. Reconnect it."
+    return {"base_url": base_url, "api_key": api_key, "error": err}
+
+
+async def _fulfill_plan_key(user_id: int, plan_id: int, amount_paise: int | None = None):
+    """Try local manual stock first; fall back to AnixMods API auto-generation if linked."""
+    ok, msg, info = await db.purchase_key_automated(user_id, plan_id)
+    if ok:
+        return True, msg, info
+    plan = await db.get_plan(plan_id)
+    if not plan or not plan.get("api_enabled") or not plan.get("api_product_id"):
+        return ok, msg, info
+    cfg = await _panel_api_settings()
+    if cfg["error"] or not cfg["api_key"]:
+        return False, "Auto Key API is not configured. Contact admin.", {}
+    try:
+        keys = await asyncio.to_thread(
+            panel_api_client.generate_keys,
+            cfg["base_url"],
+            cfg["api_key"],
+            plan["api_product_id"],
+            1,
+        )
+    except panel_api_client.PanelInsufficientBalanceError:
+        return False, "Auto Key API balance is low. Contact admin.", {}
+    except panel_api_client.PanelOutOfStockError:
+        return False, "Remote API product is out of stock.", {}
+    except panel_api_client.PanelAuthError:
+        return False, "Auto Key API authentication failed. Contact admin.", {}
+    except panel_api_client.PanelAPIError as exc:
+        return False, f"Auto Key API error: {exc}", {}
+    record = await db.record_api_key_purchase(
+        user_id,
+        plan_id,
+        keys[0],
+        amount_paise=amount_paise,
+        api_product_id=str(plan["api_product_id"]),
+    )
+    return True, "Success", record
+
+
+def _panel_api_menu_kb(has_key: bool) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(
+            "Change API Key" if has_key else "Connect API Key",
+            callback_data="adm_set_panel_api_key",
+            icon_custom_emoji_id=EMOJIS["key"][1],
+            style="success",
+        )],
+        [InlineKeyboardButton(
+            "Change Base URL",
+            callback_data="adm_set_panel_api_base",
+            icon_custom_emoji_id=EMOJIS["link"][1],
+            style="primary",
+        )],
+    ]
+    if has_key:
+        rows.append([
+            InlineKeyboardButton("Check Balance", callback_data="adm_panel_api_bal", icon_custom_emoji_id=EMOJIS["money"][1], style="primary"),
+            InlineKeyboardButton("API Catalog", callback_data="adm_panel_api_cat_0", icon_custom_emoji_id=EMOJIS["bag"][1], style="primary"),
+        ])
+        rows.append([
+            InlineKeyboardButton("Remove API Key", callback_data="adm_clear_panel_api", icon_custom_emoji_id=EMOJIS["fail"][1], style="danger"),
+        ])
+    rows.append([InlineKeyboardButton("Back", callback_data="admin_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def _render_panel_api_screen(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
+    cfg = await _panel_api_settings()
+    has_key = bool(cfg["api_key"]) and not cfg["error"]
+    bal_line = "<i>Not connected</i>"
+    if has_key:
+        try:
+            bal = await asyncio.to_thread(panel_api_client.fetch_balance, cfg["base_url"], cfg["api_key"])
+            bal_line = f"<code>${html.escape(str(bal))}</code>"
+        except Exception as exc:
+            bal_line = f"<i>Check failed ({html.escape(type(exc).__name__)})</i>"
+    elif cfg["error"]:
+        bal_line = f"<i>{html.escape(cfg['error'])}</i>"
+    note_block = f"\n\n{ce('info') if 'info' in EMOJIS else ce('sparkle')} <i>{html.escape(note)}</i>" if note else ""
+    text = (
+        f"<blockquote><b>{ce('rocket')} AUTO KEY API (RESELLER)</b></blockquote>\n\n"
+        f"<b>Status:</b> {'Connected ' + ce('success') if has_key else 'Not Connected ' + ce('fail')}\n"
+        f"<b>Base URL:</b> <code>{html.escape(cfg['base_url'])}</code>\n"
+        f"<b>API Balance:</b> {bal_line}\n\n"
+        f"<i>Link any plan under Products → Manage Plans → Link API to generate keys automatically when local stock is 0!</i>"
+        f"{note_block}"
+    )
+    await safe_edit_text(update, context, text, _panel_api_menu_kb(has_key))
+
+
+async def _render_api_catalog_picker(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    page: int = 0,
+    link_plan_id: int | None = None,
+):
+    cfg = await _panel_api_settings()
+    if cfg["error"] or not cfg["api_key"]:
+        await safe_edit_text(
+            update, context,
+            f"<blockquote>{ce('warning')} Connect your Panel API key first under Auto Key API.</blockquote>",
+            back_kb("adm_panel_api" if link_plan_id is None else f"adm_link_api_{link_plan_id}"),
+        )
+        return
+    try:
+        items = await asyncio.to_thread(panel_api_client.fetch_catalog, cfg["base_url"], cfg["api_key"])
+    except Exception as exc:
+        await safe_edit_text(
+            update, context,
+            f"<blockquote>{ce('fail')} Could not load API catalog: {html.escape(str(exc))}</blockquote>",
+            back_kb("adm_panel_api" if link_plan_id is None else f"adm_link_api_{link_plan_id}"),
+        )
+        return
+    if not items:
+        await safe_edit_text(
+            update, context,
+            f"<blockquote>{ce('warning')} API catalog returned no products.</blockquote>",
+            back_kb("adm_panel_api" if link_plan_id is None else f"adm_link_api_{link_plan_id}"),
+        )
+        return
+
+    per_page = 6
+    total_pages = max(1, (len(items) + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    chunk = items[page * per_page:(page + 1) * per_page]
+
+    lines = [
+        f"<blockquote><b>{ce('bag')} API CATALOG ({page + 1}/{total_pages})</b></blockquote>\n"
+    ]
+    buttons = []
+    for it in chunk:
+        st_icon = ce("success") if it["in_stock"] else ce("fail")
+        dur = f" · {it['duration']}" if it["duration"] else ""
+        price = f" · ${it['price']}" if it["price"] else ""
+        lines.append(f"{st_icon} <code>#{html.escape(it['id'])}</code> <b>{html.escape(it['name'][:38])}</b>{html.escape(dur + price)}")
+        if link_plan_id is not None:
+            btn_lbl = f"#{it['id']} · {it['name'][:22]}" + (f" (${it['price']})" if it["price"] else "")
+            buttons.append([InlineKeyboardButton(
+                btn_lbl,
+                callback_data=f"adm_set_plan_api_{link_plan_id}_{it['id']}",
+                style="success" if it["in_stock"] else "danger",
+            )])
+
+    if total_pages > 1:
+        prefix = f"adm_pick_api_{link_plan_id}" if link_plan_id is not None else "adm_panel_api_cat"
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("Prev", callback_data=f"{prefix}_{page - 1}", icon_custom_emoji_id=EMOJIS["left"][1]))
+        nav.append(InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data=f"{prefix}_{page}"))
+        if page < total_pages - 1:
+            nav.append(InlineKeyboardButton("Next", callback_data=f"{prefix}_{page + 1}", icon_custom_emoji_id=EMOJIS["right"][1]))
+        buttons.append(nav)
+
+    back_cb = f"adm_link_api_{link_plan_id}" if link_plan_id is not None else "adm_panel_api"
+    buttons.append([InlineKeyboardButton("Back", callback_data=back_cb, icon_custom_emoji_id=EMOJIS["back"][1], style="danger")])
+    await safe_edit_text(update, context, "\n".join(lines), InlineKeyboardMarkup(buttons))
+
+
 class HealthServer:
     """Render liveness endpoint + Telegram Mini App server."""
 
@@ -352,6 +553,7 @@ class HealthServer:
                         pm_getter=_get_pm_sync_for_api,
                         rzp_module=razorpay_checkout,
                         custom_emojis_getter=lambda: EMOJIS,
+                        panel_api_settings_getter=_panel_api_settings_sync,
                     )
                 except Exception as exc:
                     logger.warning("Mini App request error: %s", type(exc).__name__)
@@ -1008,9 +1210,15 @@ def _build_product_card(prod: dict, plans: list, stock_map: dict, global_dl_link
 
     cat_badge = _category_label(prod.get("type"))
     total_stock = sum(int(stock_map.get(pl["id"], 0)) for pl in plans)
+    has_api_auto = any(bool(pl.get("api_enabled") and pl.get("api_product_id")) for pl in plans)
     prices = [int(pl["price"]) for pl in plans] if plans else []
     price_part = f"  •  {ce('money')} <b>From:</b> <code>₹{min(prices)/100:.0f}+</code>" if prices else ""
-    stock_badge = f"{ce('success')} {total_stock} Keys Ready" if total_stock > 0 else f"{ce('fail')} Out of Stock"
+    if total_stock > 0:
+        stock_badge = f"{ce('success')} {total_stock} Keys Ready" + (" (Auto + Stock)" if has_api_auto else "")
+    elif has_api_auto:
+        stock_badge = f"{ce('success')} Auto Key Ready"
+    else:
+        stock_badge = f"{ce('fail')} Out of Stock"
     preview_banner = f"{ce('warning')} <i>ADMIN PREVIEW MODE</i>\n\n" if is_preview else ""
 
     text = (
@@ -1030,10 +1238,16 @@ def _build_product_card(prod: dict, plans: list, stock_map: dict, global_dl_link
     buttons = []
     for pl in plans:
         stock = int(stock_map.get(pl["id"], 0))
+        is_api = bool(pl.get("api_enabled") and pl.get("api_product_id"))
         if stock > 0:
             btn_text = f"{pl['duration']}  •  ₹{pl['price']/100:.0f}  ({stock} left)"
             btn_cb = "ignore" if is_preview else f"buy_plan_{pl['id']}"
             icon_id = EMOJIS["star"][1]
+            btn_style = "success"
+        elif is_api:
+            btn_text = f"{pl['duration']}  •  ₹{pl['price']/100:.0f}  (Auto Key)"
+            btn_cb = "ignore" if is_preview else f"buy_plan_{pl['id']}"
+            icon_id = EMOJIS["rocket"][1]
             btn_style = "success"
         else:
             btn_text = f"{pl['duration']}  •  SOLD OUT"
@@ -1247,7 +1461,8 @@ WAIT_FOR_RAZORPAY_KEY_ID, WAIT_FOR_RAZORPAY_KEY_SECRET = range(40, 42)
 (
     WAIT_FOR_PROD_EMOJI, WAIT_FOR_PROD_DEMO, WAIT_FOR_PROD_APK,
     WAIT_FOR_SETUP_VIDEO, WAIT_FOR_SETUP_CAPTION,
-) = range(42, 47)
+    WAIT_FOR_PANEL_API_KEY, WAIT_FOR_PANEL_API_BASE, WAIT_FOR_PLAN_API_ID,
+) = range(42, 50)
 
 
 # ==============================================================================
@@ -1769,7 +1984,8 @@ async def admin_menu_kb(user_id: int) -> InlineKeyboardMarkup:
         ])
         buttons.append([
             InlineKeyboardButton("Start Media", callback_data="adm_start_media", icon_custom_emoji_id=EMOJIS["sparkle"][1], style="success"),
-            InlineKeyboardButton("Setup Video", callback_data="adm_setup_video", icon_custom_emoji_id=EMOJIS["rocket"][1], style="success")
+            InlineKeyboardButton("Setup Video", callback_data="adm_setup_video", icon_custom_emoji_id=EMOJIS["rocket"][1], style="success"),
+            InlineKeyboardButton("Auto Key API", callback_data="adm_panel_api", icon_custom_emoji_id=EMOJIS["key"][1], style="primary"),
         ])
         buttons.append([
             InlineKeyboardButton("Staff Mgmt", callback_data="admin_staff_list", icon_custom_emoji_id=EMOJIS["admin"][1], style="primary"),
@@ -2780,7 +2996,7 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                             success = True
                         else:
                             # Deliver key automatically via bot DB
-                            success, msg, info = await db.purchase_key_automated(user_id, req["plan_id"])
+                            success, msg, info = await _fulfill_plan_key(user_id, req["plan_id"], amount_paise=req.get("amount_requested"))
 
                         if success:
                             await db.update_fund_request_by_order(order_id, "APPROVED",
@@ -3215,7 +3431,7 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
             await db.update_balance(user_id, -int(price))
             
             # Process automated key delivery
-            success, msg, delivery_data = await db.purchase_key_automated(user_id, plan_id)
+            success, msg, delivery_data = await _fulfill_plan_key(user_id, plan_id, amount_paise=int(price))
             
             if success:
                 # Update total spent
@@ -3314,6 +3530,8 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
         "adm_start_media", "adm_set_start_media", "adm_preview_start_media", "adm_clear_start_media",
         "adm_setup_video", "adm_set_setup_video", "adm_set_setup_caption",
         "adm_toggle_setup_video", "adm_preview_setup_video", "adm_clear_setup_video",
+        "adm_panel_api", "adm_set_panel_api_", "adm_clear_panel_api",
+        "adm_link_api_", "adm_unlink_api_", "adm_pick_api_", "adm_set_plan_api_",
         "adm_edit_cat_", "adm_set_cat_", "adm_edit_media_", "adm_clear_media_",
         "adm_edit_emoji_", "adm_clear_emoji_", "adm_edit_demo_", "adm_clear_demo_",
         "adm_edit_apk_", "adm_preview_prod_",
@@ -3707,19 +3925,110 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
             plans = await db.get_plans(p_id)
             text = (
                 f"<blockquote><b>📋 MANAGE PLANS</b></blockquote>\n"
-                f"<i>Click a plan to delete it.</i>\n{get_line(12)}"
+                f"<i>Tap <b>Link API</b> to enable auto key generation, or tap a plan price to delete it.</i>\n{get_line(12)}"
             )
             buttons = []
             for pl in plans:
-                buttons.append([InlineKeyboardButton(
-                    f"{pl['duration']} — ₹{pl['price']/100:.2f}",
-                    callback_data=f"adm_plan_del_{pl['id']}",
-                    icon_custom_emoji_id=EMOJIS["fail"][1],
-                    style="danger"
-                )])
+                is_api = bool(pl.get("api_enabled") and pl.get("api_product_id"))
+                tag = f" [API #{pl['api_product_id']}]" if is_api else ""
+                buttons.append([
+                    InlineKeyboardButton(
+                        f"{pl['duration']} — ₹{pl['price']/100:.0f}{tag}",
+                        callback_data=f"adm_plan_del_{pl['id']}",
+                        icon_custom_emoji_id=EMOJIS["fail"][1],
+                        style="danger",
+                    ),
+                    InlineKeyboardButton(
+                        "API ✓" if is_api else "Link API",
+                        callback_data=f"adm_link_api_{pl['id']}",
+                        icon_custom_emoji_id=EMOJIS["rocket"][1],
+                        style="success" if is_api else "primary",
+                    ),
+                ])
             buttons.append([InlineKeyboardButton("Add New Plan", callback_data=f"adm_add_plan_{p_id}", icon_custom_emoji_id=EMOJIS["plus"][1], style="success")])
             buttons.append([InlineKeyboardButton("Back", callback_data=f"adm_prod_{p_id}", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")])
             await safe_edit_text(update, context, text, InlineKeyboardMarkup(buttons))
+
+        elif data == "adm_panel_api" or data == "adm_panel_api_bal":
+            await query.answer("Checking API balance…" if data == "adm_panel_api_bal" else None)
+            await _render_panel_api_screen(update, context)
+
+        elif data.startswith("adm_panel_api_cat_"):
+            await query.answer("Loading API catalog…")
+            page = int(data.split("_")[4])
+            await _render_api_catalog_picker(update, context, page=page, link_plan_id=None)
+
+        elif data == "adm_clear_panel_api":
+            await db.set_setting("panel_api_credentials", None)
+            await db.log_admin_action(user_id, "Removed Panel API Key", "Cleared")
+            await query.answer("API key removed!")
+            await _render_panel_api_screen(update, context, "API key cleared.")
+
+        elif data.startswith("adm_link_api_"):
+            await query.answer()
+            pl_id = int(data.split("_")[3])
+            plan = await db.get_plan(pl_id)
+            if not plan:
+                await query.answer("Plan not found.", show_alert=True)
+                return
+            curr_id = plan.get("api_product_id") or "Not linked"
+            curr_name = plan.get("api_product_name") or ""
+            status = f"Enabled {ce('success')}" if plan.get("api_enabled") and plan.get("api_product_id") else f"Manual stock only"
+            text = (
+                f"<blockquote><b>{ce('rocket')} LINK AUTO KEY API</b></blockquote>\n\n"
+                f"<b>Panel:</b> {html.escape(str(plan.get('product_name', '')))}\n"
+                f"<b>Plan:</b> {html.escape(str(plan.get('duration', '')))}\n"
+                f"<b>Status:</b> {status}\n"
+                f"<b>API Product ID:</b> <code>{html.escape(str(curr_id))}</code>\n"
+                + (f"<b>API Name:</b> <i>{html.escape(str(curr_name))}</i>\n" if curr_name else "")
+                + "\n<i>When linked, if local stock hits 0, keys are generated automatically via your reseller API!</i>"
+            )
+            btns = [
+                [InlineKeyboardButton("Pick From API Catalog", callback_data=f"adm_pick_api_{pl_id}_0", icon_custom_emoji_id=EMOJIS["bag"][1], style="success")],
+                [InlineKeyboardButton("Enter API Product ID", callback_data=f"adm_enter_api_{pl_id}", icon_custom_emoji_id=EMOJIS["pencil"][1], style="primary")],
+            ]
+            if plan.get("api_product_id"):
+                btns.append([InlineKeyboardButton("Unlink API", callback_data=f"adm_unlink_api_{pl_id}", icon_custom_emoji_id=EMOJIS["fail"][1], style="danger")])
+            btns.append([InlineKeyboardButton("Back to Plans", callback_data=f"adm_plans_{plan['product_id']}", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")])
+            await safe_edit_text(update, context, text, InlineKeyboardMarkup(btns))
+
+        elif data.startswith("adm_pick_api_"):
+            await query.answer("Loading API catalog…")
+            parts = data.split("_")
+            pl_id = int(parts[3])
+            page = int(parts[4]) if len(parts) > 4 else 0
+            await _render_api_catalog_picker(update, context, page=page, link_plan_id=pl_id)
+
+        elif data.startswith("adm_set_plan_api_"):
+            parts = data.split("_")
+            pl_id = int(parts[4])
+            api_pid = "_".join(parts[5:])
+            await db.update_plan_api_product(pl_id, api_pid, api_enabled=True)
+            await db.log_admin_action(user_id, "Linked API Product", f"Plan {pl_id} -> #{api_pid}")
+            await query.answer(f"Linked to API #{api_pid}!")
+            plan = await db.get_plan(pl_id)
+            p_id = plan.get("product_id", 0)
+            await safe_edit_text(
+                update, context,
+                f"<blockquote>{ce('success')} <b>Auto Key API Linked!</b></blockquote>\n\n"
+                f"<b>Plan:</b> {html.escape(str(plan.get('duration', '')))}\n"
+                f"<b>API Product ID:</b> <code>{html.escape(api_pid)}</code>\n\n"
+                f"<i>Keys will now auto-generate from AnixMods API whenever local stock is 0!</i>",
+                back_kb(f"adm_plans_{p_id}"),
+            )
+
+        elif data.startswith("adm_unlink_api_"):
+            pl_id = int(data.split("_")[3])
+            plan = await db.get_plan(pl_id)
+            await db.update_plan_api_product(pl_id, None, None, api_enabled=False)
+            await db.log_admin_action(user_id, "Unlinked API Product", f"Plan {pl_id}")
+            await query.answer("API unlinked!")
+            p_id = plan.get("product_id", 0) if plan else 0
+            await safe_edit_text(
+                update, context,
+                f"<blockquote>{ce('success')} <b>Auto Key API unlinked for this plan.</b></blockquote>",
+                back_kb(f"adm_plans_{p_id}"),
+            )
 
         elif data.startswith("adm_plan_del_"):
             pl_id = int(data.split("_")[3])
@@ -4882,6 +5191,121 @@ async def receive_prod_apk(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=markup, parse_mode=ParseMode.HTML,
     )
     context.user_data.clear()
+    return ConversationHandler.END
+
+
+async def prompt_panel_api_key(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    await safe_edit_text(
+        update, context,
+        f"<blockquote><b>{ce('key')} CONNECT PANEL API KEY</b></blockquote>\n\n"
+        f"Send your bearer API key (e.g. <code>sp_sk_live_...</code>).\n"
+        f"<i>Your message will be deleted immediately and stored encrypted.</i>",
+        cancel_kb(),
+    )
+    return WAIT_FOR_PANEL_API_KEY
+
+
+async def receive_panel_api_key(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw_key = (update.message.text or "").strip()
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+    if len(raw_key) < 10:
+        await context.bot.send_message(
+            update.effective_chat.id,
+            f"<blockquote>{ce('warning')} Invalid API key format. Try again.</blockquote>",
+            reply_markup=cancel_kb(), parse_mode=ParseMode.HTML,
+        )
+        return WAIT_FOR_PANEL_API_KEY
+    cfg = await _panel_api_settings()
+    base_url = cfg["base_url"]
+    try:
+        bal = await asyncio.to_thread(panel_api_client.fetch_balance, base_url, raw_key)
+    except Exception as exc:
+        await context.bot.send_message(
+            update.effective_chat.id,
+            f"<blockquote>{ce('fail')} <b>API Key validation failed:</b> {html.escape(str(exc))}</blockquote>",
+            reply_markup=cancel_kb(), parse_mode=ParseMode.HTML,
+        )
+        return WAIT_FOR_PANEL_API_KEY
+    enc = _payment_cipher().encrypt(raw_key.encode()).decode()
+    await db.set_setting("panel_api_credentials", {"base_url": base_url, "api_key_enc": enc})
+    await db.log_admin_action(update.effective_user.id, "Connected Panel API", base_url)
+    await context.bot.send_message(
+        update.effective_chat.id,
+        f"<blockquote>{ce('success')} <b>Panel API Connected!</b></blockquote>\n\n"
+        f"<b>Base URL:</b> <code>{html.escape(base_url)}</code>\n"
+        f"<b>Live Balance:</b> <code>${html.escape(str(bal))}</code>",
+        reply_markup=_panel_api_menu_kb(True), parse_mode=ParseMode.HTML,
+    )
+    return ConversationHandler.END
+
+
+async def prompt_panel_api_base(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    cfg = await _panel_api_settings()
+    await safe_edit_text(
+        update, context,
+        f"<blockquote><b>{ce('link')} PANEL API BASE URL</b></blockquote>\n\n"
+        f"<b>Current:</b> <code>{html.escape(cfg['base_url'])}</code>\n\n"
+        f"Send new HTTPS base URL (default: <code>https://anixmodspanel.lol</code>).",
+        cancel_kb(),
+    )
+    return WAIT_FOR_PANEL_API_BASE
+
+
+async def receive_panel_api_base(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw = (update.message.text or "").strip().rstrip("/")
+    if not raw.lower().startswith("https://"):
+        await update.message.reply_text(
+            f"<blockquote>{ce('warning')} Base URL must start with <code>https://</code>.</blockquote>",
+            reply_markup=cancel_kb(), parse_mode=ParseMode.HTML,
+        )
+        return WAIT_FOR_PANEL_API_BASE
+    stored = await db.get_setting("panel_api_credentials", None)
+    new_doc = dict(stored) if isinstance(stored, dict) else {}
+    new_doc["base_url"] = raw
+    await db.set_setting("panel_api_credentials", new_doc)
+    await db.log_admin_action(update.effective_user.id, "Changed Panel API Base URL", raw)
+    await update.message.reply_text(
+        f"<blockquote>{ce('success')} <b>Base URL updated:</b> <code>{html.escape(raw)}</code></blockquote>",
+        reply_markup=_panel_api_menu_kb(bool(new_doc.get("api_key_enc"))), parse_mode=ParseMode.HTML,
+    )
+    return ConversationHandler.END
+
+
+async def prompt_enter_plan_api_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.callback_query.answer()
+    pl_id = int(update.callback_query.data.split("_")[3])
+    context.user_data["link_api_plan_id"] = pl_id
+    await safe_edit_text(
+        update, context,
+        f"<blockquote><b>{ce('pencil')} ENTER API PRODUCT ID</b></blockquote>\n\n"
+        f"Send the Panel API Product ID (for example: <code>1738770227</code>).",
+        cancel_kb(),
+    )
+    return WAIT_FOR_PLAN_API_ID
+
+
+async def receive_plan_api_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    raw = (update.message.text or "").strip().lstrip("#")
+    pl_id = context.user_data.get("link_api_plan_id")
+    if not raw or len(raw) > 64 or not pl_id:
+        await update.message.reply_text(
+            f"<blockquote>{ce('warning')} Send a valid API Product ID (e.g. <code>1738770227</code>).</blockquote>",
+            reply_markup=cancel_kb(), parse_mode=ParseMode.HTML,
+        )
+        return WAIT_FOR_PLAN_API_ID
+    await db.update_plan_api_product(int(pl_id), raw, api_enabled=True)
+    await db.log_admin_action(update.effective_user.id, "Linked API Product ID", f"Plan {pl_id} -> #{raw}")
+    plan = await db.get_plan(int(pl_id))
+    p_id = plan.get("product_id", 0) if plan else 0
+    await update.message.reply_text(
+        f"<blockquote>{ce('success')} <b>Plan linked to API Product <code>#{html.escape(raw)}</code>!</b></blockquote>",
+        reply_markup=back_kb(f"adm_plans_{p_id}"), parse_mode=ParseMode.HTML,
+    )
     return ConversationHandler.END
 
 
@@ -6385,6 +6809,9 @@ def main(polling_lease=None):
             CallbackQueryHandler(prompt_start_media, pattern="^adm_set_start_media$"),
             CallbackQueryHandler(prompt_setup_video, pattern="^adm_set_setup_video$"),
             CallbackQueryHandler(prompt_setup_caption, pattern="^adm_set_setup_caption$"),
+            CallbackQueryHandler(prompt_panel_api_key, pattern="^adm_set_panel_api_key$"),
+            CallbackQueryHandler(prompt_panel_api_base, pattern="^adm_set_panel_api_base$"),
+            CallbackQueryHandler(prompt_enter_plan_api_id, pattern="^adm_enter_api_"),
             CallbackQueryHandler(prompt_set_sup, pattern="^adm_set_sup$"),
             CallbackQueryHandler(prompt_set_msg, pattern="^adm_set_msg$"),
             CallbackQueryHandler(prompt_set_dl_link, pattern="^adm_set_dl_link$"),
@@ -6455,6 +6882,9 @@ def main(polling_lease=None):
                 MessageHandler((filters.PHOTO | filters.VIDEO | filters.ANIMATION | filters.Document.ALL | filters.TEXT) & ~filters.COMMAND, receive_setup_video),
             ],
             WAIT_FOR_SETUP_CAPTION:   [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_setup_caption)],
+            WAIT_FOR_PANEL_API_KEY:   [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_panel_api_key)],
+            WAIT_FOR_PANEL_API_BASE:  [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_panel_api_base)],
+            WAIT_FOR_PLAN_API_ID:     [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_plan_api_id)],
             WAIT_FOR_EDIT_PROD_DESC:  [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, receive_edit_prod_desc),
                 CallbackQueryHandler(receive_edit_prod_desc, pattern="^edit_"),

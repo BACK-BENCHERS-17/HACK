@@ -32,6 +32,7 @@ from pymongo import ASCENDING, DESCENDING, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 import razorpay_checkout
+import panel_api_client
 
 logger = logging.getLogger(__name__)
 
@@ -947,6 +948,7 @@ def _serialize_products_sync(mongo_db, category: str = "all", query: str = "") -
             pl_id = int(pl["_id"])
             price_paise = int(pl.get("price") or 0)
             cnt = stock_by_plan.get(pl_id, 0)
+            api_auto = bool(pl.get("api_enabled") and pl.get("api_product_id"))
             total_stock += cnt
             if min_price is None or price_paise < min_price:
                 min_price = price_paise
@@ -955,6 +957,8 @@ def _serialize_products_sync(mongo_db, category: str = "all", query: str = "") -
                 "duration": str(pl.get("duration") or "Plan"),
                 "price_paise": price_paise,
                 "stock": cnt,
+                "api_auto": api_auto,
+                "available": cnt > 0 or api_auto,
             })
 
         media_val = p.get("media_url") or p.get("image_url")
@@ -987,6 +991,7 @@ def _serialize_products_sync(mongo_db, category: str = "all", query: str = "") -
             "emoji_fallback": str(p.get("emoji_fallback") or "").strip(),
             "download_link": dl_val.strip() if _is_http_url(dl_val) else "",
             "total_stock": total_stock,
+            "has_api_auto": any(pl.get("api_auto") for pl in plans_out),
             "from_price_paise": min_price,
             "plans": plans_out,
         })
@@ -1018,7 +1023,12 @@ def _calc_expiry_iso(duration: str) -> Tuple[str, str]:
 
 
 def _claim_and_deliver_key_sync(
-    mongo_db, user_id: int, plan_id: int, amount_paise: int
+    mongo_db,
+    user_id: int,
+    plan_id: int,
+    amount_paise: int,
+    *,
+    panel_api_settings_getter: Optional[Callable[[], Dict[str, Any]]] = None,
 ) -> Tuple[bool, str, Dict[str, Any]]:
     plan = mongo_db.plans.find_one({"_id": int(plan_id)})
     if not plan:
@@ -1043,7 +1053,56 @@ def _claim_and_deliver_key_sync(
         return_document=ReturnDocument.AFTER,
     )
     if not key_doc:
-        return False, "Out of stock.", {}
+        # Fallback: generate via AnixMods Panel API if linked on this plan!
+        api_pid = plan.get("api_product_id")
+        if not (plan.get("api_enabled") and api_pid):
+            return False, "Out of stock.", {}
+        cfg = panel_api_settings_getter() if panel_api_settings_getter else {}
+        if cfg.get("error") or not cfg.get("api_key"):
+            return False, "Auto Key API is not configured.", {}
+        try:
+            gen_keys = panel_api_client.generate_keys(
+                cfg.get("base_url") or panel_api_client.DEFAULT_PANEL_API_BASE,
+                cfg["api_key"],
+                api_pid,
+                1,
+            )
+        except Exception as exc:
+            return False, str(exc) or "Auto Key API error.", {}
+        key_id = _next_seq_sync(mongo_db, "keys")
+        try:
+            mongo_db.keys.insert_one({
+                "_id": key_id,
+                "plan_id": int(plan_id),
+                "key_value": gen_keys[0],
+                "is_sold": 1,
+                "sold_to": int(user_id),
+                "purchase_date": purchase_iso,
+                "expiry_date": expiry_iso,
+                "source": "panel_api",
+                "api_product_id": str(api_pid),
+            })
+        except DuplicateKeyError:
+            existing = mongo_db.keys.find_one({"key_value": gen_keys[0]})
+            key_id = existing["_id"] if existing else key_id
+        purchase_id = _next_seq_sync(mongo_db, "purchases")
+        mongo_db.purchases.insert_one({
+            "_id": purchase_id,
+            "user_id": int(user_id),
+            "plan_id": int(plan_id),
+            "key_id": key_id,
+            "amount": int(amount_paise),
+            "purchase_date": purchase_iso,
+            "source": "panel_api",
+        })
+        return True, "Success", {
+            "key": gen_keys[0],
+            "expiry": expiry_iso,
+            "purchase_date": purchase_iso,
+            "product": product_name,
+            "duration": str(plan.get("duration") or ""),
+            "download_link": dl_link,
+        }
 
     purchase_id = _next_seq_sync(mongo_db, "purchases")
     mongo_db.purchases.insert_one({
@@ -1164,6 +1223,7 @@ def handle_http_request(
     rzp_module: Any = None,
     custom_emojis_getter: Optional[Callable[[], Dict[str, Tuple[str, str]]]] = None,
     custom_emoji_fetcher: Optional[Callable[[List[str]], Dict[str, Any]]] = None,
+    panel_api_settings_getter: Optional[Callable[[], Dict[str, Any]]] = None,
 ) -> bool:
     """Handle Mini App static and API routes.
 
@@ -1543,7 +1603,8 @@ def handle_http_request(
                 return True
 
             avail = int(mongo_db.keys.count_documents({"plan_id": plan_id, "is_sold": 0}))
-            if avail <= 0:
+            api_auto = bool(plan.get("api_enabled") and plan.get("api_product_id"))
+            if avail <= 0 and not api_auto:
                 _json_response(handler, 409, {"ok": False, "error": "This plan is currently out of stock."})
                 return True
 
@@ -1561,7 +1622,10 @@ def handle_http_request(
                 _json_response(handler, 400, {"ok": False, "error": "Insufficient wallet balance."})
                 return True
 
-            ok, msg, info = _claim_and_deliver_key_sync(mongo_db, uid, plan_id, final_price)
+            ok, msg, info = _claim_and_deliver_key_sync(
+                mongo_db, uid, plan_id, final_price,
+                panel_api_settings_getter=panel_api_settings_getter,
+            )
             if not ok:
                 # Refund atomically if stock vanished between check and claim.
                 mongo_db.users.update_one({"_id": uid}, {"$inc": {"balance": final_price}})
@@ -1619,7 +1683,7 @@ def handle_http_request(
                 if not plan:
                     _json_response(handler, 404, {"ok": False, "error": "Plan not found."})
                     return True
-                if int(mongo_db.keys.count_documents({"plan_id": plan_id, "is_sold": 0})) <= 0:
+                if int(mongo_db.keys.count_documents({"plan_id": plan_id, "is_sold": 0})) <= 0 and not (plan.get("api_enabled") and plan.get("api_product_id")):
                     _json_response(handler, 409, {"ok": False, "error": "This plan is currently out of stock."})
                     return True
                 base_price = int(plan.get("price") or 0)
@@ -1914,7 +1978,10 @@ def handle_http_request(
                 return True
 
             amount_paise = int(claimed.get("amount_requested") or 0)
-            ok, msg, info = _claim_and_deliver_key_sync(mongo_db, uid, int(claimed["plan_id"]), amount_paise)
+            ok, msg, info = _claim_and_deliver_key_sync(
+                mongo_db, uid, int(claimed["plan_id"]), amount_paise,
+                panel_api_settings_getter=panel_api_settings_getter,
+            )
             if not ok:
                 mongo_db.fund_requests.update_one(
                     {"order_id": order_id},

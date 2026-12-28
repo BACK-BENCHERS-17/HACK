@@ -565,6 +565,92 @@ class DatabaseManager:
             self.db.plans.delete_one({"_id": p_id})
         await asyncio.to_thread(_op)
 
+    async def update_plan_api_product(
+        self,
+        plan_id: int,
+        api_product_id: Optional[str],
+        api_product_name: Optional[str] = None,
+        api_enabled: bool = True,
+    ):
+        """Link or unlink an external Panel API product_id for automatic key generation."""
+        sets: Dict[str, Any] = {
+            "api_product_id": str(api_product_id).strip() if api_product_id else None,
+            "api_enabled": bool(api_enabled and api_product_id),
+        }
+        if api_product_name is not None:
+            sets["api_product_name"] = str(api_product_name).strip()[:120]
+        elif not api_product_id:
+            sets["api_product_name"] = None
+        await asyncio.to_thread(
+            self.db.plans.update_one,
+            {"_id": int(plan_id)},
+            {"$set": sets},
+        )
+
+    async def record_api_key_purchase(
+        self,
+        user_id: int,
+        plan_id: int,
+        key_value: str,
+        amount_paise: Optional[int] = None,
+        api_product_id: Optional[str] = None,
+    ) -> dict:
+        """Persist a freshly generated Panel API key into keys + purchases."""
+        def _op():
+            plan = self.db.plans.find_one({"_id": int(plan_id)}) or {}
+            product = self.db.products.find_one({"_id": plan.get("product_id")}) if plan else None
+            product_name = product["name"] if product else "Unknown"
+            duration = str(plan.get("duration") or "30 Days")
+            days = 30
+            try:
+                digits = "".join(filter(str.isdigit, duration))
+                if digits:
+                    days = max(1, min(3650, int(digits)))
+            except Exception:
+                pass
+            purchase_date = datetime.now().isoformat()
+            expiry_date = (datetime.now() + timedelta(days=days)).isoformat()
+            next_k = self.db.counters.find_one_and_update(
+                {"_id": "keys"}, {"$inc": {"seq": 1}},
+                upsert=True, return_document=ReturnDocument.AFTER,
+            )
+            key_id = next_k["seq"]
+            try:
+                self.db.keys.insert_one({
+                    "_id": key_id,
+                    "plan_id": int(plan_id),
+                    "key_value": str(key_value),
+                    "is_sold": 1,
+                    "sold_to": int(user_id),
+                    "purchase_date": purchase_date,
+                    "expiry_date": expiry_date,
+                    "source": "panel_api",
+                    "api_product_id": str(api_product_id or ""),
+                })
+            except DuplicateKeyError:
+                existing = self.db.keys.find_one({"key_value": str(key_value)})
+                key_id = existing["_id"] if existing else key_id
+            next_p = self.db.counters.find_one_and_update(
+                {"_id": "purchases"}, {"$inc": {"seq": 1}},
+                upsert=True, return_document=ReturnDocument.AFTER,
+            )
+            self.db.purchases.insert_one({
+                "_id": next_p["seq"],
+                "user_id": int(user_id),
+                "plan_id": int(plan_id),
+                "key_id": key_id,
+                "amount": int(amount_paise if amount_paise is not None else plan.get("price", 0)),
+                "purchase_date": purchase_date,
+                "source": "panel_api",
+            })
+            return {
+                "key": str(key_value),
+                "expiry": expiry_date,
+                "product": product_name,
+                "duration": duration,
+            }
+        return await asyncio.to_thread(_op)
+
     # ------------------------------------------------------------------
     # Keys
     # ------------------------------------------------------------------

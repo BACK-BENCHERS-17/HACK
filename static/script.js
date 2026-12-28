@@ -611,7 +611,8 @@
   }
 
   function spotlightCardHtml(p, i) {
-    const inStock = p.total_stock > 0;
+    const inStock = p.total_stock > 0 || Boolean(p.has_api_auto);
+    const badgeLbl = p.total_stock > 0 ? `${p.total_stock} left` : (p.has_api_auto ? "Auto Key" : "Out");
     const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "Soon";
     const mediaHtml = p.media_url && p.media_type !== "link"
       ? renderMediaEl(p.media_url, p.media_type, "", { alt: p.name })
@@ -622,7 +623,7 @@
           ${mediaHtml}
           <div class="spot-badges">
             <span class="badge badge-dark">${esc(p.type_label)}</span>
-            <span class="badge ${inStock ? "badge-in" : "badge-out"}">${inStock ? `${p.total_stock} left` : "Out"}</span>
+            <span class="badge ${inStock ? "badge-in" : "badge-out"}">${badgeLbl}</span>
           </div>
         </div>
         <div class="spot-body">
@@ -636,7 +637,8 @@
   }
 
   function productRowHtml(p, i) {
-    const inStock = p.total_stock > 0;
+    const inStock = p.total_stock > 0 || Boolean(p.has_api_auto);
+    const stockLbl = p.total_stock > 0 ? `${p.total_stock} ready` : (p.has_api_auto ? "Auto Key" : "Out");
     const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "";
     const priceBadge = priceText
       ? `<span class="row-price">${esc(priceText)}</span>`
@@ -651,7 +653,7 @@
           </div>
           <div class="row-sub">${esc(p.description_text || p.type_label)}</div>
           <div class="row-meta-inline">
-            <span class="badge ${inStock ? "badge-in" : "badge-out"}">${inStock ? `${p.total_stock} ready` : "Out"}</span>
+            <span class="badge ${inStock ? "badge-in" : "badge-out"}">${stockLbl}</span>
             <span>${esc(p.type_label)}</span>
           </div>
         </div>
@@ -662,7 +664,8 @@
   }
 
   function productCardHtml(p, i) {
-    const inStock = p.total_stock > 0;
+    const inStock = p.total_stock > 0 || Boolean(p.has_api_auto);
+    const stockLbl = p.total_stock > 0 ? `${p.total_stock} in stock` : (p.has_api_auto ? "Auto Key" : "Out of stock");
     const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "Soon";
     const mediaHtml = p.media_url && p.media_type !== "link"
       ? renderMediaEl(p.media_url, p.media_type, "", { alt: p.name })
@@ -674,7 +677,7 @@
           ${mediaHtml}
           <div class="banner-overlay-badges">
             <span class="badge badge-dark">${esc(p.type_label)}</span>
-            <span class="badge ${inStock ? "badge-in" : "badge-out"}">${inStock ? `${p.total_stock} in stock` : "Out of stock"}</span>
+            <span class="badge ${inStock ? "badge-in" : "badge-out"}">${stockLbl}</span>
           </div>
         </div>
         <div class="product-body">
@@ -1044,7 +1047,7 @@
     if (!p) return;
     haptic("light");
 
-    const firstInStock = p.plans.find((pl) => pl.stock > 0) || p.plans[0] || null;
+    const firstInStock = p.plans.find((pl) => pl.stock > 0 || pl.api_auto) || p.plans[0] || null;
     state.selectedPlanId = firstInStock ? firstInStock.id : null;
 
     let mediaBlock = "";
@@ -1075,7 +1078,7 @@
       ${mediaBlock}
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
         <span class="badge badge-soft">${esc(p.type_label)}</span>
-        <span class="badge ${p.total_stock > 0 ? "badge-in" : "badge-out"}">${p.total_stock > 0 ? `${p.total_stock} in stock` : "Out of stock"}</span>
+        <span class="badge ${(p.total_stock > 0 || p.has_api_auto) ? "badge-in" : "badge-out"}">${p.total_stock > 0 ? `${p.total_stock} in stock` : (p.has_api_auto ? "Auto Key Ready" : "Out of stock")}</span>
         ${state.me && state.me.is_reseller && state.me.reseller_discount > 0 ? `<span class="badge badge-gold">-${esc(state.me.reseller_discount)}% Reseller</span>` : ""}
       </div>
       ${actionLinks.length ? `<div class="row-actions" style="margin-bottom:10px;">${actionLinks.join("")}</div>` : ""}
@@ -1085,7 +1088,8 @@
         ${p.plans.length ? p.plans.map((pl) => {
           const disc = discountedPaise(pl.price_paise);
           const hasDisc = disc < pl.price_paise;
-          const out = pl.stock <= 0;
+          const out = pl.stock <= 0 && !pl.api_auto;
+          const stockText = pl.stock > 0 ? `${pl.stock} available` : (pl.api_auto ? "Auto Key · Instant" : "Out of stock");
           const sel = pl.id === state.selectedPlanId;
           return `
             <div class="plan-item ${sel ? "selected" : ""} ${out ? "out" : ""}" data-select-plan="${pl.id}" data-out="${out ? "1" : "0"}" role="button" tabindex="${out ? "-1" : "0"}">
@@ -1093,7 +1097,7 @@
                 <span class="plan-radio" aria-hidden="true"></span>
                 <div>
                   <div class="plan-dur">${esc(pl.duration)}</div>
-                  <div class="plan-stock">${out ? "Out of stock" : `${pl.stock} available`}</div>
+                  <div class="plan-stock">${stockText}</div>
                 </div>
               </div>
               <div class="plan-price-wrap">
@@ -1113,7 +1117,7 @@
 
   function buildProductFooter(p) {
     const plan = p.plans.find((pl) => pl.id === state.selectedPlanId);
-    if (!plan || plan.stock <= 0) {
+    if (!plan || (plan.stock <= 0 && !plan.api_auto)) {
       return `<button class="btn btn-secondary btn-block" disabled type="button">Out of Stock</button>`;
     }
     const price = discountedPaise(plan.price_paise);
