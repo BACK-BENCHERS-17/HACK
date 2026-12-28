@@ -261,6 +261,28 @@ class MiniAppAdminAPITests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(self.db.settings.find_one({"_id": "maintenance_mode"})["value"], "1")
 
+    def test_tg_media_range_206_serving(self):
+        import os, tempfile
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            tf.write(b"0123456789ABCDEF")
+            tmp_path = tf.name
+        try:
+            h = FakeHandler("GET", "/api/tg-media/product/1/media", headers={"Range": "bytes=0-3"})
+            mini_app_api._serve_file_with_range(h, tmp_path, "video/mp4")
+            self.assertEqual(h.status, 206)
+            self.assertEqual(h.resp_headers["Content-Type"], "video/mp4")
+            self.assertEqual(h.resp_headers["Accept-Ranges"], "bytes")
+            self.assertEqual(h.resp_headers["Content-Range"], "bytes 0-3/16")
+            self.assertEqual(h.wfile.getvalue(), b"0123")
+        finally:
+            os.remove(tmp_path)
+
+    def test_mime_detection_handles_telegram_video_paths(self):
+        self.assertEqual(mini_app_api._guess_tg_media_mime("videos/file_12"), "video/mp4")
+        self.assertEqual(mini_app_api._guess_tg_media_mime("animations/file_9"), "video/mp4")
+        self.assertEqual(mini_app_api._guess_tg_media_mime("file_3.mov"), "video/mp4")
+        self.assertEqual(mini_app_api._guess_tg_media_mime("photos/file_1.jpg"), "image/jpeg")
+
 
 if __name__ == "__main__":
     unittest.main()

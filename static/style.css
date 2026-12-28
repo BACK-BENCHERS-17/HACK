@@ -1458,3 +1458,107 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .adm-catalog-list { max-height: 360px; overflow-y: auto; }
 .adm-grid-list { display: flex; flex-direction: column; gap: 8px; }
 select.field-input { appearance: auto; }
+
+/* Media fallback box (when inline video cannot play) */
+.media-fallback-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px 14px;
+  border-radius: 13px;
+  background: var(--surface-alt);
+  border: 1px dashed var(--border);
+  margin-bottom: 12px;
+  text-align: center;
+}
+
+/* Redesigned Live Stock Sheet */
+.stock-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.stock-kpi {
+  background: var(--surface-alt);
+  border: 1px solid var(--sep);
+  border-radius: 12px;
+  padding: 9px 10px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.stock-kpi strong {
+  font-size: 18px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+.stock-kpi span {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.stock-list-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.stock-panel-card {
+  width: 100%;
+  text-align: left;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 11px 12px;
+  color: var(--text);
+  font-family: var(--font);
+  transition: transform 0.14s var(--ease-pop), border-color 0.16s ease;
+}
+.stock-panel-card:active { transform: scale(0.985); }
+.stock-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 9px;
+}
+.stock-panel-title {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.stock-panel-name {
+  font-size: 14.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.stock-plan-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.stock-plan-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 9px;
+  font-size: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--sep);
+  color: var(--text-secondary);
+}
+.stock-plan-chip strong {
+  font-size: 11.5px;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 6px;
+}
+.stock-plan-chip.st-ready strong { background: var(--success-bg); color: #8ff0b9; }
+.stock-plan-chip.st-auto strong { background: rgba(46, 166, 255, 0.18); color: #7ccbff; }
+.stock-plan-chip.st-out strong { background: var(--danger-bg); color: #ff9c9c; }

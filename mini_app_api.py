@@ -788,23 +788,175 @@ def _notify_admins_ticket_sync(
 
 def _guess_tg_media_mime(file_path: str, media_type: str = "") -> str:
     low = (file_path or "").lower()
-    if low.endswith(".mp4") or low.endswith(".m4v"):
+    if low.endswith((".mp4", ".m4v", ".mov")) or low.startswith(("videos/", "animations/")):
         return "video/mp4"
     if low.endswith(".webm"):
         return "video/webm"
-    if low.endswith(".mov"):
-        return "video/quicktime"
     if low.endswith(".gif"):
         return "image/gif"
     if low.endswith(".png"):
         return "image/png"
     if low.endswith(".webp"):
         return "image/webp"
-    if low.endswith(".jpg") or low.endswith(".jpeg"):
+    if low.endswith((".jpg", ".jpeg")):
         return "image/jpeg"
     if media_type in ("video", "animation"):
         return "video/mp4"
     return "image/jpeg"
+
+
+MEDIA_DISK_CACHE_DIR = os.path.join(tempfile.gettempdir(), "hack_store_media_cache")
+MAX_MEDIA_CACHE_BYTES = 16 * 1024 * 1024  # 16 MB per video/image
+_MEDIA_CACHE_LOCK = threading.Lock()
+
+
+def _media_cache_paths(file_id: str) -> Tuple[str, str]:
+    digest = hashlib.sha256(str(file_id or "").encode("utf-8")).hexdigest()[:32]
+    return (
+        os.path.join(MEDIA_DISK_CACHE_DIR, f"{digest}.bin"),
+        os.path.join(MEDIA_DISK_CACHE_DIR, f"{digest}.meta"),
+    )
+
+
+def _load_or_cache_tg_media(file_id: str, file_path: str, fallback_ct: str, bot_token: str) -> Optional[Tuple[str, str]]:
+    """Download Telegram media (<=16MB) to temp disk so we can serve rock-solid HTTP 206 Ranges."""
+    bin_path, meta_path = _media_cache_paths(file_id)
+    if os.path.isfile(bin_path) and os.path.isfile(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as mf:
+                ct = mf.read().strip() or fallback_ct
+            if os.path.getsize(bin_path) > 0:
+                return bin_path, ct
+        except OSError:
+            pass
+
+    url = f"https://api.telegram.org/file/bot{bot_token}/{quote(file_path)}"
+    try:
+        with _TG_SESSION.get(url, stream=True, timeout=(6.0, 25.0)) as resp:
+            if resp.status_code != 200:
+                with _EMOJI_CACHE_LOCK:
+                    _TG_FILE_PATH_CACHE.pop(str(file_id or "").strip(), None)
+                return None
+            ct_hdr = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if not ct_hdr or ct_hdr in ("application/octet-stream", "binary/octet-stream", "application/binary"):
+                ct = fallback_ct
+            elif ct_hdr == "video/quicktime":
+                ct = "video/mp4"
+            else:
+                ct = ct_hdr
+            cl_hdr = resp.headers.get("Content-Length")
+            if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > MAX_MEDIA_CACHE_BYTES:
+                return None
+            with _MEDIA_CACHE_LOCK:
+                os.makedirs(MEDIA_DISK_CACHE_DIR, exist_ok=True)
+                # Keep temp cache bounded (~24 files)
+                try:
+                    bins = [
+                        os.path.join(MEDIA_DISK_CACHE_DIR, f)
+                        for f in os.listdir(MEDIA_DISK_CACHE_DIR)
+                        if f.endswith(".bin")
+                    ]
+                    if len(bins) >= 24:
+                        bins.sort(key=lambda p: os.path.getmtime(p))
+                        for old in bins[: len(bins) - 20]:
+                            try:
+                                os.remove(old)
+                                mp = old[:-4] + ".meta"
+                                if os.path.exists(mp):
+                                    os.remove(mp)
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+                tmp_path = bin_path + f".{os.getpid()}.tmp"
+                total = 0
+                with open(tmp_path, "wb") as out:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > MAX_MEDIA_CACHE_BYTES:
+                            out.close()
+                            try:
+                                os.remove(tmp_path)
+                            except OSError:
+                                pass
+                            return None
+                        out.write(chunk)
+                if total == 0:
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                    return None
+                os.replace(tmp_path, bin_path)
+                with open(meta_path, "w", encoding="utf-8") as mf:
+                    mf.write(ct)
+                return bin_path, ct
+    except Exception as exc:
+        logger.debug("Media cache download skipped (%s).", type(exc).__name__)
+        return None
+
+
+def _serve_file_with_range(handler, file_path_on_disk: str, content_type: str) -> bool:
+    """Serve a local file with full RFC-7233 byte-range (206 Partial Content) support."""
+    try:
+        total_size = os.path.getsize(file_path_on_disk)
+    except OSError:
+        _json_response(handler, 404, {"ok": False, "error": "Media unavailable."})
+        return True
+
+    range_hdr = (handler.headers.get("Range") or "").strip()
+    start = 0
+    end = total_size - 1
+    status = 200
+    m = re.fullmatch(r"bytes=(\d*)-(\d*)", range_hdr)
+    if m and total_size > 0:
+        s_str, e_str = m.group(1), m.group(2)
+        if s_str and e_str:
+            start = int(s_str)
+            end = min(int(e_str), total_size - 1)
+        elif s_str:
+            start = int(s_str)
+            end = total_size - 1
+        elif e_str:
+            suffix = int(e_str)
+            start = max(0, total_size - suffix)
+            end = total_size - 1
+        if start > end or start >= total_size:
+            handler.send_response(416)
+            handler.send_header("Content-Range", f"bytes */{total_size}")
+            handler.send_header("Accept-Ranges", "bytes")
+            handler.end_headers()
+            return True
+        status = 206
+
+    length = max(0, end - start + 1)
+    handler.send_response(status)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Accept-Ranges", "bytes")
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.send_header("Content-Length", str(length))
+    if status == 206:
+        handler.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
+    handler.send_header("Cache-Control", "public, max-age=3600")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.end_headers()
+
+    if handler.command.upper() != "HEAD" and length > 0:
+        try:
+            with open(file_path_on_disk, "rb") as f:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = f.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    handler.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+    return True
 
 
 def _resolve_tg_file_path(file_id: str, bot_token: str, media_type: str = "") -> Optional[Tuple[str, str]]:
@@ -834,12 +986,19 @@ def _resolve_tg_file_path(file_id: str, bot_token: str, media_type: str = "") ->
 
 
 def _stream_tg_media_response(handler, file_id: str, bot_token: str, media_type: str = "") -> bool:
-    """Stream a Telegram file_id safely with HTTP 206 Range support (for iOS/Android <video>)."""
+    """Serve a Telegram file_id safely with guaranteed HTTP 206 Range support for iOS/Android <video>."""
     resolved = _resolve_tg_file_path(file_id, bot_token, media_type=media_type)
     if not resolved:
         _json_response(handler, 404, {"ok": False, "error": "Media unavailable."})
         return True
     file_path, fallback_ct = resolved
+
+    # Fast path: cache <=16MB Telegram media on temp disk for guaranteed RFC-7233 206 Ranges
+    cached = _load_or_cache_tg_media(file_id, file_path, fallback_ct, bot_token)
+    if cached:
+        disk_path, ct = cached
+        return _serve_file_with_range(handler, disk_path, ct)
+
     url = f"https://api.telegram.org/file/bot{bot_token}/{quote(file_path)}"
     req_headers: Dict[str, str] = {}
     range_hdr = handler.headers.get("Range")
@@ -1523,13 +1682,20 @@ def handle_http_request(
                 "categories": cats,
                 "total_products": len(items),
                 "total_keys": sum(i["total_stock"] for i in items),
+                "auto_api_plans": sum(
+                    sum(1 for pl in i["plans"] if pl.get("api_auto"))
+                    for i in items
+                ),
                 "items": [
                     {
                         "id": i["id"],
                         "name": i["name"],
                         "type": i["type"],
                         "type_label": i["type_label"],
+                        "emoji_id": i.get("emoji_id", ""),
+                        "emoji_fallback": i.get("emoji_fallback", ""),
                         "total_stock": i["total_stock"],
+                        "has_api_auto": bool(i.get("has_api_auto")),
                         "plans": i["plans"],
                     }
                     for i in items

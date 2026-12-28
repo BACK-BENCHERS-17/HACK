@@ -712,6 +712,40 @@ class DatabaseManager:
             return summary
         return await asyncio.to_thread(_op)
 
+    async def get_stock_overview(self) -> List[Dict[str, Any]]:
+        """Structured live stock grouped with category, prices, counts, and Auto API status."""
+        def _op():
+            items = []
+            for prod in self.db.products.find({"is_active": 1}).sort("name", ASCENDING):
+                plans_out = []
+                total_ready = 0
+                has_auto = False
+                for plan in self.db.plans.find({"product_id": prod["_id"]}).sort("price", ASCENDING):
+                    cnt = int(self.db.keys.count_documents({"plan_id": plan["_id"], "is_sold": 0}))
+                    api_auto = bool(plan.get("api_enabled") and plan.get("api_product_id"))
+                    total_ready += cnt
+                    if api_auto:
+                        has_auto = True
+                    plans_out.append({
+                        "id": int(plan["_id"]),
+                        "duration": str(plan.get("duration") or "Plan"),
+                        "price": int(plan.get("price") or 0),
+                        "count": cnt,
+                        "api_auto": api_auto,
+                    })
+                items.append({
+                    "id": int(prod["_id"]),
+                    "name": str(prod.get("name") or "Panel"),
+                    "type": self._normalize_product_type(prod.get("type")),
+                    "emoji_id": str(prod.get("emoji_id") or "").strip(),
+                    "emoji_fallback": str(prod.get("emoji_fallback") or "").strip(),
+                    "total_ready": total_ready,
+                    "has_auto": has_auto,
+                    "plans": plans_out,
+                })
+            return items
+        return await asyncio.to_thread(_op)
+
     async def get_available_key_count(self, plan_id: int) -> int:
         return await asyncio.to_thread(self.db.keys.count_documents, {"plan_id": int(plan_id), "is_sold": 0})
 

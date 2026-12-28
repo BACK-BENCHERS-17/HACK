@@ -3342,25 +3342,72 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
 
         elif data == "user_stock":
             await query.answer()
-            summary = await db.get_stock_summary()
-            if not summary:
+            items = await db.get_stock_overview()
+            if not items:
                 await safe_edit_text(
                     update, context,
                     f"<blockquote>{ce('warning')} No stock available right now.</blockquote>",
                     back_kb("user_main"),
                 )
                 return
-            text = f"<blockquote><b>{ce('search')} CURRENT STOCK STATUS {ce('stock')}</b></blockquote>\n\n"
-            stock_lines = []
-            for prod_name, plans in summary.items():
-                stock_lines.append(f"<b>{ce('game')} {html.escape(str(prod_name))}</b>")
-                for pl in plans:
-                    stock_lines.append(f"  ├ {ce('key')} <b>{html.escape(str(pl['duration']))}: {pl['count']} keys</b>")
-                stock_lines.append("")
-            text += "<blockquote expandable>" + "\n".join(stock_lines).strip() + "</blockquote>"
+            total_keys = sum(it["total_ready"] for it in items)
+            total_auto = sum(1 for it in items for pl in it["plans"] if pl["api_auto"])
+            cat_order = [
+                ("root", "ROOT", ce("shield")),
+                ("nonroot", "NON-ROOT", ce("mobile")),
+                ("ios", "iOS / iPAD", ce("apple")),
+                ("pc", "PC / EMULATOR", ce("globe")),
+                ("both", "ALL DEVICES", ce("sparkle")),
+            ]
+            grouped = {k: [] for k, _, _ in cat_order}
+            for it in items:
+                ck = it["type"] if it["type"] in grouped else "both"
+                grouped[ck].append(it)
+
+            parts = [
+                f"<blockquote><b>{ce('stock')} LIVE STOCK</b>\n"
+                f"<i>Panels: <b>{len(items)}</b>  ·  Ready: <b>{total_keys}</b>  ·  Auto API: <b>{total_auto}</b></i></blockquote>"
+            ]
+            for ck, label, icon_html in cat_order:
+                prods = grouped[ck]
+                if not prods:
+                    continue
+                sec_lines = [f"<b>{icon_html} {label}</b>"]
+                for p in prods:
+                    badge = (
+                        f"{ce('success')} <b>{p['total_ready']} ready</b>"
+                        if p["total_ready"] > 0
+                        else (f"{ce('fire')} <b>Auto Key</b>" if p["has_auto"] else f"{ce('fail')} <i>Out</i>")
+                    )
+                    sec_lines.append(f"\n<b>{html.escape(p['name'])}</b>  —  {badge}")
+                    if not p["plans"]:
+                        sec_lines.append("  <code>No plans yet</code>")
+                    for pl in p["plans"]:
+                        pr = pl["price"] / 100.0
+                        pr_txt = f"₹{int(pr)}" if pr.is_integer() else f"₹{pr:.2f}"
+                        if pl["count"] > 0:
+                            st_txt = f"{pl['count']} left" + (" + Auto" if pl["api_auto"] else "")
+                        elif pl["api_auto"]:
+                            st_txt = "Auto Key"
+                        else:
+                            st_txt = "Out"
+                        sec_lines.append(f"  <code>{html.escape(pl['duration'])} · {pr_txt}  —  {st_txt}</code>")
+                parts.append("<blockquote>" + "\n".join(sec_lines) + "</blockquote>")
+
+            text = "\n".join(parts)
             buttons = [
-                [InlineKeyboardButton("BUY HACK", callback_data="user_buy_hack", icon_custom_emoji_id=EMOJIS["cart"][1], style="primary")],
-                [InlineKeyboardButton("Back", callback_data="user_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")],
+                [
+                    InlineKeyboardButton("Root", callback_data="cat_root", icon_custom_emoji_id=EMOJIS["shield"][1], style="primary"),
+                    InlineKeyboardButton("Non-Root", callback_data="cat_nonroot", icon_custom_emoji_id=EMOJIS["mobile"][1], style="primary"),
+                ],
+                [
+                    InlineKeyboardButton("iOS", callback_data="cat_ios", icon_custom_emoji_id=EMOJIS["apple"][1], style="primary"),
+                    InlineKeyboardButton("PC", callback_data="cat_pc", icon_custom_emoji_id=EMOJIS["globe"][1], style="primary"),
+                ],
+                [
+                    InlineKeyboardButton("Refresh", callback_data="user_stock", icon_custom_emoji_id=EMOJIS["refresh"][1], style="success"),
+                    InlineKeyboardButton("Back", callback_data="user_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger"),
+                ],
             ]
             await safe_edit_text(update, context, text, InlineKeyboardMarkup(buttons))
 
@@ -4755,10 +4802,8 @@ async def _process_add_fund(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             qr_photo.name = f"{order_id}.png"
 
             caption = (
-                f"<blockquote><b>{ce('money')} ADD FUNDS — ₹{amt:.2f}</b></blockquote>\n\n"
-                f"Scan the QR below to add money to your wallet.\n\n"
-                f"<i>{ce('warning')} QR expires at: <b>{expires_at}</b></i>\n"
-                f"<code>Order ID: {order_id}</code>"
+                f"<b>SCAN &amp; PAY ₹{amt:.2f}</b> · <i>Exp {expires_at}</i>\n"
+                f"<code>{order_id}</code>"
             )
             buttons = [
                 [InlineKeyboardButton("I'VE PAID", callback_data=f"verify_pay_{order_id}", icon_custom_emoji_id=EMOJIS["success"][1], style="success")],

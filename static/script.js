@@ -101,41 +101,81 @@
       }
       return `<video class="${cls}" src="${esc(playSrc)}" ${attrs.join(" ")}></video>`;
     }
-    return `<img class="${cls}" src="${esc(clean)}" alt="${esc(opts.alt || "Media")}" loading="${opts.eager ? "eager" : "lazy"}" />`;
+    const fbAttrs = (opts.fallbackEmojiId || opts.fallbackEmoji)
+      ? ` data-img-fb-id="${esc(opts.fallbackEmojiId || "")}" data-img-fb="${esc(opts.fallbackEmoji || "🎮")}"`
+      : "";
+    return `<img class="${cls}" src="${esc(clean)}" alt="${esc(opts.alt || "Media")}" loading="${opts.eager ? "eager" : "lazy"}"${fbAttrs} />`;
   }
 
-  // Mobile WebViews (iOS WKWebView / Android) ignore HTML autoplay unless triggered via JS after mount
+  // Mobile & Desktop WebViews: trigger autoplay, handle Range/codec errors, and auto-upgrade mislabeled video <img>
   function activateVideos(rootEl = document) {
+    // 1. If an <img> fails (e.g. a video file_id was accidentally labeled media_type="photo"), try <video> once
+    rootEl.querySelectorAll("img").forEach((img) => {
+      if (img.dataset.imgBound) return;
+      img.dataset.imgBound = "1";
+      const src = img.getAttribute("src") || "";
+      if (!src.startsWith("/api/tg-media/") && !/\.(mp4|webm|mov|m4v)(\?|$)/i.test(src)) return;
+      img.addEventListener("error", () => {
+        if (img.dataset.triedVideo === "1" || !img.parentElement) return;
+        const vid = document.createElement("video");
+        vid.className = img.className;
+        vid.src = src.includes("#") ? src : `${src}#t=0.001`;
+        vid.playsInline = true;
+        vid.setAttribute("playsinline", "");
+        vid.setAttribute("webkit-playsinline", "");
+        vid.setAttribute("preload", "auto");
+        vid.muted = true;
+        vid.defaultMuted = true;
+        vid.loop = true;
+        vid.autoplay = true;
+        vid.setAttribute("data-vid-fb-id", img.dataset.imgFbId || "");
+        vid.setAttribute("data-vid-fb", img.dataset.imgFb || "🎮");
+        if (img.classList.contains("sheet-media")) {
+          vid.setAttribute("controls", "");
+        }
+        img.replaceWith(vid);
+        activateVideos(vid.parentElement);
+      }, { once: true });
+    });
+
+    // 2. Bind every <video> with autoplay kick, Low Power Mode controls fallback, and clean emoji/error fallback
     const vids = rootEl.querySelectorAll("video");
     vids.forEach((v) => {
       if (v.dataset.vidBound) return;
       v.dataset.vidBound = "1";
       v.playsInline = true;
+      v.setAttribute("playsinline", "");
       v.setAttribute("webkit-playsinline", "");
       const wantsControls = v.hasAttribute("controls");
       if (!wantsControls) {
         v.muted = true;
         v.defaultMuted = true;
       }
-      v.addEventListener("error", () => {
-        // Never leave an ugly broken/black box on mobile — gracefully fall back to the panel's custom emoji
+      const handleFail = () => {
+        if (!v.parentElement) return;
         const fbId = v.dataset.vidFbId || "";
         const fbChar = v.dataset.vidFb || "🎮";
-        if (!wantsControls && v.parentElement) {
+        if (wantsControls) {
+          const box = document.createElement("div");
+          box.className = "media-fallback-box";
+          box.innerHTML = `${ceHtml(fbId, fbChar, "tg-ce-xl")}<span class="muted">Video preview unavailable inline (may exceed 20 MB limit).</span>`;
+          v.replaceWith(box);
+          hydrateCustomEmojis(box);
+        } else {
           const holder = document.createElement("div");
           holder.className = "banner-center-emoji";
           holder.innerHTML = ceHtml(fbId, fbChar, "tg-ce-banner");
           v.replaceWith(holder);
           hydrateCustomEmojis(holder);
         }
-      }, { once: true });
+      };
+      v.addEventListener("error", handleFail, { once: true });
 
       if (v.hasAttribute("autoplay")) {
         const tryPlay = () => {
           const p = v.play();
           if (p && typeof p.catch === "function") {
             p.catch(() => {
-              // On iOS Low Power Mode autoplay is blocked — reveal native controls so user can tap Play
               if (!v.hasAttribute("controls")) {
                 v.setAttribute("controls", "");
               }
@@ -1138,6 +1178,8 @@
         muted: !isVideoType(p.media_url, p.media_type),
         alt: p.name,
         eager: true,
+        fallbackEmojiId: p.emoji_id,
+        fallbackEmoji: p.emoji_fallback || "🎮",
       });
     } else if (p.emoji_id) {
       mediaBlock = `<div class="sheet-emoji-hero">${ceHtml(p.emoji_id, p.emoji_fallback || "🎮", "tg-ce-banner")}</div>`;
@@ -1403,23 +1445,75 @@
     });
   }
 
-  function openStockSheet() {
+  function renderStockListHtml(catFilter = "all") {
+    const s = state.stock || { items: [] };
+    const filtered = (s.items || []).filter((item) => {
+      if (catFilter === "all") return true;
+      return item.type === catFilter || item.type === "both";
+    });
+    if (!filtered.length) {
+      return `<div class="empty-state" style="padding:20px 12px;"><p>No panels in this category.</p></div>`;
+    }
+    return filtered.map((item) => {
+      const prod = state.allProducts.find((p) => p.id === item.id) || state.products.find((p) => p.id === item.id);
+      const iconHtml = (item.emoji_id || item.emoji_fallback)
+        ? ceHtml(item.emoji_id, item.emoji_fallback || "🎮", "tg-ce-md")
+        : (prod ? productCe(prod, "tg-ce-md") : uiCe("game", "🎮", "tg-ce-md"));
+      const hasAuto = Boolean(item.has_api_auto || (item.plans || []).some((pl) => pl.api_auto));
+      const badgeCls = item.total_stock > 0 ? "badge-in" : (hasAuto ? "badge-soft" : "badge-out");
+      const badgeTxt = item.total_stock > 0 ? `${item.total_stock} ready` : (hasAuto ? "Auto Key" : "Out");
+      return `
+        <button class="stock-panel-card" data-open-product="${item.id}" type="button">
+          <div class="stock-panel-head">
+            <div class="stock-panel-title">
+              <div class="row-icon icon-sm">${iconHtml}</div>
+              <div style="min-width:0;">
+                <div class="stock-panel-name">${esc(item.name)}</div>
+                <div class="muted" style="font-size:12px;">${esc(item.type_label || "All Devices")}</div>
+              </div>
+            </div>
+            <span class="badge ${badgeCls}">${badgeTxt}</span>
+          </div>
+          <div class="stock-plan-grid">
+            ${(item.plans && item.plans.length) ? item.plans.map((pl) => {
+              const pBadgeCls = pl.stock > 0 ? "st-ready" : (pl.api_auto ? "st-auto" : "st-out");
+              const pStatus = pl.stock > 0 ? `${pl.stock}` : (pl.api_auto ? "Auto" : "Out");
+              return `
+                <div class="stock-plan-chip ${pBadgeCls}">
+                  <span>${esc(pl.duration)} · ${esc(fmtInr(pl.price_paise || 0))}</span>
+                  <strong>${pStatus}</strong>
+                </div>`;
+            }).join("") : `<span class="muted" style="font-size:12px;">No plans added</span>`}
+          </div>
+        </button>`;
+    }).join("");
+  }
+
+  function openStockSheet(initialCat = "all") {
     const s = state.stock;
     if (!s || !s.items) return toast("Stock is loading…");
+    const autoCount = Number(s.auto_api_plans || (s.items || []).reduce((acc, it) => acc + (it.plans || []).filter((pl) => pl.api_auto).length, 0));
+    const cats = [
+      ["all", "All"],
+      ["root", "Root"],
+      ["nonroot", "Non-Root"],
+      ["ios", "iOS"],
+      ["pc", "PC"],
+    ];
     openSheet({
-      titleHtml: `${uiCe("stock", "📦", "tg-ce-md")}<span>Live Stock (${s.total_keys})</span>`,
-      bodyHtml: s.items.length ? `<div class="group-card">${s.items.map((item) => {
-        const prod = state.allProducts.find((p) => p.id === item.id) || state.products.find((p) => p.id === item.id);
-        return `
-          <div class="list-row" style="cursor:default;">
-            <div class="row-icon icon-sm">${prod ? productCe(prod, "tg-ce-md") : ""}</div>
-            <div class="row-main">
-              <div class="row-title" style="font-size:15px;">${esc(item.name)}</div>
-              <div class="row-meta-inline">${item.plans.map((pl) => `<span>${esc(pl.duration)}: ${pl.stock}</span>`).join(" · ")}</div>
-            </div>
-            <span class="badge ${item.total_stock > 0 ? "badge-in" : "badge-out"}">${item.total_stock}</span>
-          </div>`;
-      }).join("")}</div>` : `<div class="empty-state"><p>No active panels yet.</p></div>`,
+      titleHtml: `${uiCe("stock", "📦", "tg-ce-md")}<span>Live Stock</span>`,
+      bodyHtml: `
+        <div class="stock-kpi-row">
+          <div class="stock-kpi"><strong>${Number(s.total_products || s.items.length || 0)}</strong><span>Panels</span></div>
+          <div class="stock-kpi"><strong style="color:var(--success);">${Number(s.total_keys || 0)}</strong><span>Ready</span></div>
+          <div class="stock-kpi"><strong style="color:var(--primary);">${autoCount}</strong><span>Auto API</span></div>
+        </div>
+        <div class="chips-row" style="margin-bottom:10px;" id="stock-sheet-cats">
+          ${cats.map(([k, lbl]) => `
+            <button class="chip-btn ${initialCat === k ? "active" : ""}" data-stock-cat="${k}" type="button">${lbl}</button>
+          `).join("")}
+        </div>
+        <div id="stock-sheet-list" class="stock-list-wrap">${renderStockListHtml(initialCat)}</div>`,
     });
   }
 
@@ -1476,6 +1570,20 @@
       state.category = target.dataset.catJump;
       await loadProducts();
       return setActiveTab("store");
+    }
+    if (target.dataset.stockCat) {
+      haptic("light");
+      const ck = target.dataset.stockCat;
+      document.querySelectorAll("#stock-sheet-cats .chip-btn").forEach((el) => {
+        el.classList.toggle("active", el.dataset.stockCat === ck);
+      });
+      const box = $("stock-sheet-list");
+      if (box) {
+        cleanupLottie(box);
+        box.innerHTML = renderStockListHtml(ck);
+        hydrateCustomEmojis(box);
+      }
+      return;
     }
     if (target.dataset.catFilter) {
       haptic("light");

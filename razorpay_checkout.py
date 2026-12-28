@@ -79,9 +79,6 @@ def _extract_pure_qr_png(image_bytes: bytes) -> bytes:
     w, h = img.size
     if w < 180 or h < 180:
         return image_bytes
-    # Already roughly square with no large poster header/footer
-    if 0.9 <= (w / float(h)) <= 1.12 and w <= 1000:
-        return image_bytes
 
     # Downsample moderately for fast row/column transition scanning while preserving QR modules
     scale = min(1.0, 800.0 / float(max(w, h)))

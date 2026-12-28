@@ -81,6 +81,23 @@ def _is_http_url(value: Any) -> bool:
     return s.lower().startswith(("http://", "https://"))
 
 
+def _infer_media_type(url: str, explicit: str = "") -> Optional[str]:
+    ex = str(explicit or "").strip().lower()
+    if ex in ("photo", "video", "animation", "link"):
+        return ex
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    if re.search(r"\.(mp4|webm|mov|m4v)(\?|$)", low):
+        return "video"
+    if re.search(r"\.(gif)(\?|$)", low):
+        return "animation"
+    if re.search(r"\.(jpe?g|png|webp)(\?|$)", low):
+        return "photo"
+    return "photo"
+
+
 def _normalize_category(raw: Any) -> str:
     val = str(raw or "").strip().lower().replace("-", "").replace("_", "").replace(" ", "")
     if val in ("root", "nonroot", "ios", "pc", "both"):
@@ -586,9 +603,9 @@ def handle_admin_request(
                 "is_active": 1 if body.get("is_active", True) else 0,
                 "image_url": None,
                 "media_url": media_url or None,
-                "media_type": (media_type or None) if media_url else None,
+                "media_type": _infer_media_type(media_url, media_type) if media_url else None,
                 "demo_url": demo_url or None,
-                "demo_type": (demo_type or None) if demo_url else None,
+                "demo_type": _infer_media_type(demo_url, demo_type or "video") if demo_url else None,
                 "emoji_id": emoji_id if _EMOJI_ID_RE.match(emoji_id) else None,
                 "emoji_fallback": emoji_fb or None,
                 "download_link": dl_link if _is_http_url(dl_link) else None,
@@ -641,7 +658,10 @@ def handle_admin_request(
                         sets["image_url"] = None
                         sets["media_type"] = None
                     elif "media_type" in body:
-                        sets["media_type"] = str(body.get("media_type") or "").strip() or None
+                        sets["media_type"] = _infer_media_type(mu, str(body.get("media_type") or ""))
+                    else:
+                        prev_mt = str(prod.get("media_type") or "") if mu == str(prod.get("media_url") or "") else ""
+                        sets["media_type"] = _infer_media_type(mu, prev_mt)
                 elif "media_type" in body:
                     sets["media_type"] = str(body.get("media_type") or "").strip() or None
                 if "demo_url" in body:
@@ -650,7 +670,9 @@ def handle_admin_request(
                     if not du:
                         sets["demo_type"] = None
                     elif "demo_type" in body:
-                        sets["demo_type"] = str(body.get("demo_type") or "").strip() or None
+                        sets["demo_type"] = _infer_media_type(du, str(body.get("demo_type") or ""))
+                    else:
+                        sets["demo_type"] = _infer_media_type(du, "video")
                 elif "demo_type" in body:
                     sets["demo_type"] = str(body.get("demo_type") or "").strip() or None
                 if sets:
