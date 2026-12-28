@@ -1647,16 +1647,20 @@ async def _send_razorpay_qr(context, *, user_id, amount_paise, plan_id, order_ty
     qr_photo = io.BytesIO(qr["image"])
     qr_photo.name = f"{order_id}.png"
     amt_label = f"₹{int(amount)}" if float(amount).is_integer() else f"₹{amount:.2f}"
+    caption = (
+        f"<b>SCAN &amp; PAY {amt_label}</b> · <i>15 min</i>\n"
+        f"<code>{html.escape(order_id)}</code>"
+    )
     if order_type == "FUND":
         cancel_callback = "user_main"
         buttons = [
-            [InlineKeyboardButton(f"I'VE PAID · {amt_label}", callback_data=f"verify_pay_{order_id}", icon_custom_emoji_id=EMOJIS["success"][1], style="success")],
+            [InlineKeyboardButton("I'VE PAID", callback_data=f"verify_pay_{order_id}", icon_custom_emoji_id=EMOJIS["success"][1], style="success")],
             [InlineKeyboardButton("Copy Order ID", copy_text=CopyTextButton(text=order_id))],
             [InlineKeyboardButton("Cancel", callback_data=cancel_callback, icon_custom_emoji_id=EMOJIS["back"][1], style="danger")],
         ]
     else:
         buttons = [
-            [InlineKeyboardButton(f"I'VE PAID · {amt_label}", callback_data=f"verify_pay_{order_id}", icon_custom_emoji_id=EMOJIS["success"][1], style="success")],
+            [InlineKeyboardButton("I'VE PAID", callback_data=f"verify_pay_{order_id}", icon_custom_emoji_id=EMOJIS["success"][1], style="success")],
             [InlineKeyboardButton("Copy Order ID", copy_text=CopyTextButton(text=order_id))],
             [InlineKeyboardButton("Generate New QR", callback_data=f"gen_qr_{plan_id}", icon_custom_emoji_id=EMOJIS["refresh"][1], style="primary")],
             [InlineKeyboardButton("Cancel", callback_data=f"buy_plan_{plan_id}", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")],
@@ -1666,7 +1670,9 @@ async def _send_razorpay_qr(context, *, user_id, amount_paise, plan_id, order_ty
         message = await context.bot.send_photo(
             chat_id=user_id,
             photo=qr_photo,
+            caption=caption,
             reply_markup=InlineKeyboardMarkup(buttons),
+            parse_mode=ParseMode.HTML,
         )
     except Exception:
         try:
@@ -2780,12 +2786,16 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                             pass
                         raise RuntimeError("The payment order could not be saved.")
 
-                    # Pure QR image only (no caption clutter — amount & Order ID live on buttons)
+                    # Pure QR image (no Razorpay/brand poster) with clean short caption
                     qr_photo = io.BytesIO(order.qr_image)
                     qr_photo.name = f"{order_id}.png"
                     amt_label = f"₹{int(price_inr)}" if float(price_inr).is_integer() else f"₹{price_inr:.2f}"
+                    caption = (
+                        f"<b>SCAN &amp; PAY {amt_label}</b> · <i>Exp {expires_at}</i>\n"
+                        f"<code>{order_id}</code>"
+                    )
                     buttons = [
-                        [InlineKeyboardButton(f"I'VE PAID · {amt_label}", callback_data=f"verify_pay_{order_id}", icon_custom_emoji_id=EMOJIS["success"][1], style="success")],
+                        [InlineKeyboardButton("I'VE PAID", callback_data=f"verify_pay_{order_id}", icon_custom_emoji_id=EMOJIS["success"][1], style="success")],
                         [InlineKeyboardButton("Copy Order ID", copy_text=CopyTextButton(text=order_id))],
                         [InlineKeyboardButton("Generate New QR", callback_data=f"gen_qr_{plan_id}", icon_custom_emoji_id=EMOJIS["refresh"][1], style="primary")],
                         [InlineKeyboardButton("Cancel", callback_data=f"buy_plan_{plan_id}", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")],
@@ -2797,7 +2807,9 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                     msg = await context.bot.send_photo(
                         chat_id=user_id,
                         photo=qr_photo,
+                        caption=caption,
                         reply_markup=InlineKeyboardMarkup(buttons),
+                        parse_mode=ParseMode.HTML,
                     )
 
                     # Schedule expiration job (15 minutes = 900 seconds).
@@ -4787,8 +4799,12 @@ async def _process_add_fund(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             qr_photo = io.BytesIO(order.qr_image)
             qr_photo.name = f"{order_id}.png"
             amt_label = f"₹{int(amt)}" if float(amt).is_integer() else f"₹{amt:.2f}"
+            caption = (
+                f"<b>SCAN &amp; PAY {amt_label}</b> · <i>Exp {expires_at}</i>\n"
+                f"<code>{order_id}</code>"
+            )
             buttons = [
-                [InlineKeyboardButton(f"I'VE PAID · {amt_label}", callback_data=f"verify_pay_{order_id}", icon_custom_emoji_id=EMOJIS["success"][1], style="success")],
+                [InlineKeyboardButton("I'VE PAID", callback_data=f"verify_pay_{order_id}", icon_custom_emoji_id=EMOJIS["success"][1], style="success")],
                 [InlineKeyboardButton("Copy Order ID", copy_text=CopyTextButton(text=order_id))],
                 [InlineKeyboardButton("Cancel", callback_data="user_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")],
             ]
@@ -4800,7 +4816,9 @@ async def _process_add_fund(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             msg = await context.bot.send_photo(
                 chat_id=chat_id,
                 photo=qr_photo,
+                caption=caption,
                 reply_markup=InlineKeyboardMarkup(buttons),
+                parse_mode=ParseMode.HTML,
             )
             context.job_queue.run_once(
                 qr_expiration_job, when=900,

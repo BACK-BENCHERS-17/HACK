@@ -48,6 +48,41 @@ class RazorpayQRTests(unittest.TestCase):
             with self.assertRaises(razorpay_checkout.PaymentAuthenticationError):
                 razorpay_checkout.validate_credentials("rzp_test_id", "secret")
 
+    def test_extract_pure_qr_strips_tall_and_square_razorpay_posters(self):
+        import qrcode
+        from PIL import Image, ImageDraw
+
+        qr = qrcode.QRCode(box_size=10, border=1)
+        qr.add_data("upi://pay?pa=merchant@rzp&pn=Store&am=49.00&cu=INR&tn=ORDER123")
+        qr.make(fit=True)
+        qimg = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+
+        # Tall dark-blue Razorpay-style poster
+        tall = Image.new("RGB", (768, 1280), "#0C2451")
+        d = ImageDraw.Draw(tall)
+        d.rounded_rectangle((56, 230, 712, 1080), radius=30, fill="white")
+        tall.paste(qimg.resize((480, 480), Image.Resampling.NEAREST), (144, 380))
+        d.rectangle((140, 910, 620, 955), fill="#222222")
+        buf1 = BytesIO()
+        tall.save(buf1, format="PNG")
+        out1 = Image.open(BytesIO(razorpay_checkout._extract_pure_qr_png(buf1.getvalue())))
+        self.assertEqual(out1.size, (900, 900))
+        self.assertEqual(out1.getpixel((5, 5)), (255, 255, 255))
+        self.assertEqual(out1.getpixel((894, 894)), (255, 255, 255))
+
+        # Square branded poster with header & footer
+        sq = Image.new("RGB", (800, 800), "#0C2451")
+        d2 = ImageDraw.Draw(sq)
+        d2.rounded_rectangle((120, 120, 680, 680), radius=24, fill="white")
+        sq.paste(qimg.resize((420, 420), Image.Resampling.NEAREST), (190, 170))
+        d2.rectangle((180, 725, 620, 765), fill="#aaaaaa")
+        buf2 = BytesIO()
+        sq.save(buf2, format="PNG")
+        out2 = Image.open(BytesIO(razorpay_checkout._extract_pure_qr_png(buf2.getvalue())))
+        self.assertEqual(out2.size, (900, 900))
+        self.assertEqual(out2.getpixel((5, 5)), (255, 255, 255))
+        self.assertEqual(out2.getpixel((894, 894)), (255, 255, 255))
+
     def test_qr_verification_requires_captured_matching_amount(self):
         client = MagicMock()
         client.qrcode.fetch_all_payments.return_value = {
@@ -192,9 +227,8 @@ class RazorpayBotFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent["chat_id"], 42)
         self.assertIsInstance(sent["photo"], BytesIO)
         self.assertEqual(sent["photo"].getvalue(), b"png-image")
-        self.assertIsNone(sent.get("caption"))
-        btn_texts = [b.text for row in sent["reply_markup"].inline_keyboard for b in row]
-        self.assertTrue(any("₹25" in t for t in btn_texts))
+        self.assertIn("SCAN", sent["caption"])
+        self.assertIn("₹25", sent["caption"])
         context.job_queue.run_once.assert_called_once()
 
     async def test_only_selected_gateway_is_returned(self):
