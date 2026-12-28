@@ -1,0 +1,266 @@
+"""Unit tests for the Hack Store Mini App Admin API & RBAC."""
+
+import io
+import json
+import unittest
+from unittest.mock import patch
+
+import mini_app_admin_api
+import mini_app_api
+from test_mini_app import FakeCollection, make_init_data
+
+BOT_TOKEN = "123456:TEST_TOKEN_ADMIN_SUITE"
+SUPER_ADMIN_ID = 111111
+STAFF_ID = 222222
+NORMAL_USER_ID = 333333
+
+
+class FakeMongoDB:
+    def __init__(self):
+        self.users = FakeCollection([
+            {"_id": SUPER_ADMIN_ID, "first_name": "Owner", "username": "owner", "balance": 0, "total_spent": 0, "is_staff": 0, "is_banned": 0},
+            {"_id": STAFF_ID, "first_name": "Mod", "username": "mod", "balance": 0, "total_spent": 0, "is_staff": 1, "is_banned": 0},
+            {"_id": NORMAL_USER_ID, "first_name": "Buyer", "username": "buyer", "balance": 50000, "total_spent": 10000, "is_staff": 0, "is_banned": 0},
+        ])
+        self.products = FakeCollection()
+        self.plans = FakeCollection()
+        self.keys = FakeCollection()
+        self.purchases = FakeCollection()
+        self.tickets = FakeCollection()
+        self.fund_requests = FakeCollection()
+        self.settings = FakeCollection([{"_id": "maintenance_mode", "value": "0"}])
+        self.promo_codes = FakeCollection()
+        self.redeemed_promos = FakeCollection()
+        self.counters = FakeCollection()
+        self.admin_logs = FakeCollection()
+        self.orders = FakeCollection()
+        self.verification_logs = FakeCollection()
+
+    def __getitem__(self, name):
+        return getattr(self, name)
+
+
+class FakeHandler:
+    def __init__(self, method: str, path: str, *, headers=None, body=None):
+        self.command = method
+        self.path = path
+        self.headers = dict(headers or {})
+        raw = json.dumps(body).encode("utf-8") if isinstance(body, (dict, list)) else (body or b"")
+        if raw and "Content-Length" not in self.headers:
+            self.headers["Content-Length"] = str(len(raw))
+        self.rfile = io.BytesIO(raw)
+        self.wfile = io.BytesIO()
+        self.status = None
+        self.resp_headers = {}
+
+    def send_response(self, status):
+        self.status = status
+
+    def send_header(self, k, v):
+        self.resp_headers[k] = v
+
+    def end_headers(self):
+        pass
+
+    def json(self):
+        return json.loads(self.wfile.getvalue().decode("utf-8"))
+
+
+def _call(db, method, path, user_id, *, body=None):
+    user = {"id": user_id, "first_name": f"U{user_id}"}
+    init_data = make_init_data(BOT_TOKEN, user)
+    h = FakeHandler(method, path, headers={"Authorization": f"tma {init_data}"}, body=body)
+    handled = mini_app_api.handle_http_request(
+        h,
+        mongo_db=db,
+        bot_token=BOT_TOKEN,
+        admin_ids=[SUPER_ADMIN_ID],
+        bot_username_getter=lambda: "TestStoreBot",
+    )
+    assert handled is True
+    return h.status, h.json()
+
+
+class MiniAppAdminAPITests(unittest.TestCase):
+    def setUp(self):
+        self.db = FakeMongoDB()
+        # FakeCollection.find_one_and_update for counters/keys/fund_requests
+        self._patch_fake_collections()
+
+    def _patch_fake_collections(self):
+        from test_mini_app import _match_query
+        for col_name in ("counters", "keys", "plans", "fund_requests"):
+            col = getattr(self.db, col_name)
+            if not hasattr(col, "find_one_and_update"):
+                def _make_foau(c):
+                    def _foau(query, update, upsert=False, return_document=None):
+                        for d in c.docs:
+                            if _match_query(d, query):
+                                c._apply(d, update)
+                                return dict(d)
+                        if upsert:
+                            new_doc = dict(query)
+                            c._apply(new_doc, update)
+                            c.docs.append(new_doc)
+                            return dict(new_doc)
+                        return None
+                    return _foau
+                col.find_one_and_update = _make_foau(col)
+            if not hasattr(col, "delete_many"):
+                def _make_dm(c):
+                    def _dm(query):
+                        c.docs = [d for d in c.docs if not _match_query(d, query)]
+                    return _dm
+                col.delete_many = _make_dm(col)
+
+        def _agg(pipeline):
+            grp = pipeline[0]["$group"]
+            if grp.get("_id") is None:
+                total = sum(int(d.get("amount") or 0) for d in self.db.purchases.docs)
+                return [{"_id": None, "total": total}] if self.db.purchases.docs else []
+            return []
+        self.db.purchases.aggregate = _agg
+
+    def test_rbac_blocks_regular_user_and_limits_staff(self):
+        st, data = _call(self.db, "GET", "/api/admin/overview", NORMAL_USER_ID)
+        self.assertEqual(st, 403)
+        self.assertEqual(data["code"], "FORBIDDEN")
+
+        st, data = _call(self.db, "GET", "/api/admin/overview", STAFF_ID)
+        self.assertEqual(st, 200)
+        self.assertFalse(data["is_super_admin"])
+        self.assertTrue(data["is_staff"])
+
+        # Staff cannot change staff role or payment settings or send broadcast
+        st, data = _call(self.db, "POST", f"/api/admin/users/{NORMAL_USER_ID}/staff", STAFF_ID, body={"enabled": True})
+        self.assertEqual(st, 403)
+        self.assertEqual(data["code"], "SUPER_ADMIN_ONLY")
+
+        st, data = _call(self.db, "POST", "/api/admin/broadcast", STAFF_ID, body={"text": "hi"})
+        self.assertEqual(st, 403)
+
+    def test_me_exposes_can_admin_and_badge_counts(self):
+        self.db.tickets.insert_one({"_id": 1, "user_id": NORMAL_USER_ID, "message": "help", "status": "OPEN"})
+        self.db.fund_requests.insert_one({"_id": 1, "user_id": NORMAL_USER_ID, "status": "PENDING", "amount": 1000})
+
+        st, me_user = _call(self.db, "GET", "/api/me", NORMAL_USER_ID)
+        self.assertEqual(st, 200)
+        self.assertFalse(me_user["can_admin"])
+        self.assertEqual(me_user["open_tickets_count"], 0)
+
+        st, me_staff = _call(self.db, "GET", "/api/me", STAFF_ID)
+        self.assertEqual(st, 200)
+        self.assertTrue(me_staff["can_admin"])
+        self.assertFalse(me_staff["is_super_admin"])
+        self.assertEqual(me_staff["open_tickets_count"], 1)
+        self.assertEqual(me_staff["pending_payments_count"], 1)
+
+    def test_product_plan_stock_lifecycle(self):
+        st, res = _call(self.db, "POST", "/api/admin/products", SUPER_ADMIN_ID, body={
+            "name": "DRIP CLIENT",
+            "type": "non-root",
+            "description": "Fast APK",
+            "download_link": "https://t.me/apk_channel",
+        })
+        self.assertEqual(st, 201)
+        prod_id = res["product"]["id"]
+        self.assertEqual(res["product"]["type"], "nonroot")
+
+        st, res = _call(self.db, "POST", f"/api/admin/products/{prod_id}/plans", SUPER_ADMIN_ID, body={
+            "duration": "12 Hours",
+            "price_rupees": 49,
+            "api_product_id": "1738770227",
+        })
+        self.assertEqual(st, 201)
+        plan_id = res["plan_id"]
+        self.assertTrue(res["product"]["plans"][0]["api_enabled"])
+
+        st, res = _call(self.db, "POST", "/api/admin/keys/bulk", SUPER_ADMIN_ID, body={
+            "plan_id": plan_id,
+            "keys": "KEY-A\nKEY-B\nKEY-C",
+        })
+        self.assertEqual(st, 200)
+        self.assertEqual(res["added"], 3)
+        self.assertEqual(res["available"], 3)
+
+        st, res = _call(self.db, "PATCH", f"/api/admin/products/{prod_id}", SUPER_ADMIN_ID, body={"is_active": False})
+        self.assertEqual(st, 200)
+        self.assertFalse(res["product"]["is_active"])
+
+        st, res = _call(self.db, "DELETE", f"/api/admin/products/{prod_id}", SUPER_ADMIN_ID)
+        self.assertEqual(st, 200)
+        self.assertEqual(self.db.products.count_documents({}), 0)
+        self.assertEqual(self.db.plans.count_documents({}), 0)
+
+    def test_user_balance_reseller_ban_staff_and_promos(self):
+        st, res = _call(self.db, "POST", f"/api/admin/users/{NORMAL_USER_ID}/balance", STAFF_ID, body={"amount_rupees": 100})
+        self.assertEqual(st, 200)
+        self.assertEqual(res["user"]["balance_paise"], 60000)
+
+        st, res = _call(self.db, "POST", f"/api/admin/users/{NORMAL_USER_ID}/reseller", SUPER_ADMIN_ID, body={"days": 30, "discount": 20})
+        self.assertEqual(st, 200)
+        self.assertTrue(res["user"]["is_reseller"])
+        self.assertEqual(res["user"]["reseller_discount"], 20.0)
+
+        st, res = _call(self.db, "POST", f"/api/admin/users/{NORMAL_USER_ID}/ban", SUPER_ADMIN_ID, body={"banned": True})
+        self.assertEqual(st, 200)
+        self.assertTrue(res["user"]["is_banned"])
+
+        st, res = _call(self.db, "POST", "/api/admin/promos", SUPER_ADMIN_ID, body={"code": "SAVE50", "reward_rupees": 50, "max_uses": 10})
+        self.assertEqual(st, 201)
+        st, res = _call(self.db, "GET", "/api/admin/promos", STAFF_ID)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(res["items"]), 1)
+        st, res = _call(self.db, "DELETE", "/api/admin/promos/SAVE50", SUPER_ADMIN_ID)
+        self.assertEqual(st, 200)
+        self.assertEqual(self.db.promo_codes.count_documents({}), 0)
+
+    def test_ticket_reply_and_payment_settings_encryption(self):
+        self.db.tickets.insert_one({"_id": 7, "user_id": NORMAL_USER_ID, "message": "Need help", "status": "OPEN", "admin_pins": []})
+        with patch.object(mini_app_admin_api, "_send_tg_message", return_value=(True, 99, "")), \
+             patch.object(mini_app_admin_api, "_tg_api_post", return_value=(True, {})):
+            st, res = _call(self.db, "POST", "/api/admin/tickets/7/reply", STAFF_ID, body={"reply": "Fixed now!"})
+            self.assertEqual(st, 200)
+            self.assertTrue(res["delivered"])
+        tkt = self.db.tickets.find_one({"_id": 7})
+        self.assertEqual(tkt["status"], "CLOSED")
+        self.assertEqual(tkt["reply"], "Fixed now!")
+
+        st, res = _call(self.db, "POST", "/api/admin/payment-settings", SUPER_ADMIN_ID, body={
+            "payment_gateway": "fam",
+            "upi_id": "shop@fam",
+            "gmail_username": "shop@gmail.com",
+            "gmail_app_password": "abcd efgh ijkl mnop",
+        })
+        self.assertEqual(st, 200)
+        self.assertTrue(res["payment"]["gmail_connected"])
+        self.assertNotIn("password_enc", json.dumps(res))
+        self.assertNotIn("abcd", json.dumps(res))
+
+        # Verify encrypted secret can be opened with exact same Fernet cipher derivation
+        raw_doc = self.db.settings.find_one({"_id": "payment_gmail"})["value"]
+        dec = mini_app_admin_api._payment_cipher(BOT_TOKEN).decrypt(raw_doc["password_enc"].encode()).decode()
+        self.assertEqual(dec, "abcdefghijklmnop")
+
+    def test_panel_api_settings_and_maintenance_toggle(self):
+        with patch("panel_api_client.fetch_balance", return_value="12.50"):
+            st, res = _call(self.db, "POST", "/api/admin/panel-api", SUPER_ADMIN_ID, body={
+                "base_url": "https://anixmodspanel.lol",
+                "api_key": "sp_sk_live_secret123456789",
+            })
+            self.assertEqual(st, 200)
+            self.assertTrue(res["configured"])
+            self.assertEqual(res["balance"], "12.50")
+
+        st, res = _call(self.db, "GET", "/api/admin/panel-api", SUPER_ADMIN_ID)
+        self.assertEqual(st, 200)
+        self.assertTrue(res["configured"])
+        self.assertNotIn("secret123456789", json.dumps(res))
+
+        st, res = _call(self.db, "PATCH", "/api/admin/settings", STAFF_ID, body={"maintenance_mode": True})
+        self.assertEqual(st, 200)
+        self.assertEqual(self.db.settings.find_one({"_id": "maintenance_mode"})["value"], "1")
+
+
+if __name__ == "__main__":
+    unittest.main()

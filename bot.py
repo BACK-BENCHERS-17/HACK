@@ -585,6 +585,9 @@ class HealthServer:
                     return
                 self.send_error(404)
 
+            do_PATCH = do_POST
+            do_DELETE = do_POST
+            do_PUT = do_POST
             do_HEAD = do_GET
 
             def log_message(self, format, *args):

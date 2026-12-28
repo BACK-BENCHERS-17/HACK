@@ -33,6 +33,7 @@ from pymongo.errors import DuplicateKeyError
 
 import razorpay_checkout
 import panel_api_client
+import mini_app_admin_api
 
 logger = logging.getLogger(__name__)
 
@@ -1299,6 +1300,29 @@ def handle_http_request(
         return True
 
     try:
+        # ── Admin Console API (/api/admin/*) ────────────────────────────
+        if raw_path.startswith("/api/admin/"):
+            auth = require_auth()
+            if not auth:
+                return True
+            auth_user, user_doc = auth
+            return mini_app_admin_api.handle_admin_request(
+                handler,
+                raw_path=raw_path,
+                method=method,
+                params=params,
+                mongo_db=mongo_db,
+                bot_token=bot_token,
+                admin_ids=admin_ids,
+                auth_user=auth_user,
+                user_doc=user_doc,
+                bot_username_getter=bot_username_getter,
+                approve_fund_request_fn=_approve_fund_request_sync,
+                claim_and_deliver_fn=_claim_and_deliver_key_sync,
+                panel_api_settings_getter=panel_api_settings_getter,
+                rzp_module=rzp,
+            )
+
         # ── Public: Bootstrap ───────────────────────────────────────────
         if raw_path == "/api/bootstrap" and method in ("GET", "HEAD"):
             brand = str(_get_setting_sync(mongo_db, "global_brand_name", "") or os.getenv("BRAND_NAME", "Hack Store")).strip()
@@ -1541,6 +1565,11 @@ def handle_http_request(
             keys_count = int(mongo_db.keys.count_documents({"sold_to": uid}))
             bot_uname = (bot_username_getter() if bot_username_getter else "").lstrip("@")
             ref_link = f"https://t.me/{bot_uname}?start=ref_{uid}" if bot_uname else ""
+            is_super_admin = uid in admin_ids
+            is_staff_user = int(user_doc.get("is_staff") or 0) == 1
+            can_admin = is_super_admin or is_staff_user
+            open_tickets_count = int(mongo_db.tickets.count_documents({"status": "OPEN"})) if can_admin else 0
+            pending_payments_count = int(mongo_db.fund_requests.count_documents({"status": {"$in": ["PENDING", "PAID_NO_STOCK"]}})) if can_admin else 0
             _json_response(handler, 200, {
                 "ok": True,
                 "user_id": uid,
@@ -1555,7 +1584,12 @@ def handle_http_request(
                 "referral_link": ref_link,
                 "is_reseller": is_reseller,
                 "reseller_discount": discount,
-                "is_admin": uid in admin_ids,
+                "is_admin": is_super_admin,
+                "is_super_admin": is_super_admin,
+                "is_staff": is_staff_user,
+                "can_admin": can_admin,
+                "open_tickets_count": open_tickets_count,
+                "pending_payments_count": pending_payments_count,
                 "maintenance_mode": str(_get_setting_sync(mongo_db, "maintenance_mode", "0")) == "1",
             })
             return True

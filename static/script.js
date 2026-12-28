@@ -973,6 +973,24 @@
       ? `<img src="${esc(safeUrl(me.photo_url))}" alt="Avatar" />`
       : esc(initials);
     return `
+      ${me && me.can_admin ? (() => {
+        const badgeCnt = Number(me.open_tickets_count || 0) + Number(me.pending_payments_count || 0);
+        return `
+          <div class="group-card anim-item" style="--i:0;margin-bottom:12px;">
+            <button class="list-row" data-action="open-admin" type="button">
+              <div class="row-icon icon-sm">${uiCe("admin", "👑", "tg-ce-md")}</div>
+              <div class="row-main">
+                <div class="row-title" style="display:flex;align-items:center;gap:6px;">
+                  <span>Admin Console</span>
+                  ${badgeCnt > 0 ? `<span class="badge badge-gold">${badgeCnt} pending</span>` : ""}
+                </div>
+                <div class="row-sub">Products, stock, API keys, tickets, payments, broadcast &amp; settings</div>
+              </div>
+              ${CHEVRON_SVG}
+            </button>
+          </div>`;
+      })() : ""}
+
       <section class="profile-head anim-item" style="--i:0">
         <div class="avatar">${avatarHtml}</div>
         <div style="min-width:0;flex:1;">
@@ -1050,6 +1068,9 @@
     else if (state.tab === "store") container.innerHTML = renderStore();
     else if (state.tab === "keys") container.innerHTML = renderKeys();
     else if (state.tab === "wallet") container.innerHTML = renderWallet();
+    else if (state.tab === "admin" && state.me && state.me.can_admin && window.HackStoreAdmin) {
+      container.innerHTML = window.HackStoreAdmin.render();
+    }
     else container.innerHTML = renderProfile();
 
     hydrateCustomEmojis(container);
@@ -1438,7 +1459,12 @@
 
     if (target.dataset.tab) {
       haptic("light");
-      return setActiveTab(target.dataset.tab);
+      const nextTab = target.dataset.tab;
+      setActiveTab(nextTab);
+      if (nextTab === "admin" && window.HackStoreAdmin) {
+        await window.HackStoreAdmin.open("overview");
+      }
+      return;
     }
     if (target.dataset.openProduct) return openProductSheet(target.dataset.openProduct);
     if (target.dataset.openDemo) return openDemoSheet(target.dataset.openDemo);
@@ -1486,6 +1512,10 @@
     if (action === "go-home") return setActiveTab("home");
     if (action === "go-store") return setActiveTab("store");
     if (action === "go-wallet") return setActiveTab("wallet");
+    if (action === "open-admin" && state.me && state.me.can_admin && window.HackStoreAdmin) {
+      setActiveTab("admin");
+      return window.HackStoreAdmin.open("overview");
+    }
     if (action === "view-my-keys") { closeSheet(); return setActiveTab("keys"); }
     if (action === "clear-filters") { state.category = "all"; state.search = ""; await loadProducts(); return render(); }
     if (action === "refresh-keys") { await loadKeys(); return render(); }
@@ -1588,9 +1618,20 @@
     if (!initData) return;
     try {
       state.me = await api("/api/me");
+      syncAdminNav();
     } catch (err) {
       if (err.code === "BANNED") toast(err.message, "error");
     }
+  }
+  function syncAdminNav() {
+    const canAdm = Boolean(state.me && state.me.can_admin);
+    const btn = $("nav-admin-btn");
+    const nav = document.querySelector(".bottom-nav");
+    const dot = $("nav-admin-dot");
+    if (btn) btn.classList.toggle("hidden", !canAdm);
+    if (nav) nav.style.gridTemplateColumns = canAdm ? "repeat(6, 1fr)" : "repeat(5, 1fr)";
+    const pending = Number((state.me && state.me.open_tickets_count) || 0) + Number((state.me && state.me.pending_payments_count) || 0);
+    if (dot) dot.classList.toggle("hidden", !(canAdm && pending > 0));
   }
   async function loadKeys() {
     if (!initData) return;
@@ -1611,9 +1652,13 @@
       loadProducts().then(() => render()).catch(() => {});
       return;
     }
-    const tabMatch = sp.match(/^tab_(home|store|keys|wallet|profile)$/i);
+    const tabMatch = sp.match(/^tab_(home|store|keys|wallet|profile|admin)$/i);
     if (tabMatch) {
-      setActiveTab(tabMatch[1].toLowerCase());
+      const t = tabMatch[1].toLowerCase();
+      setActiveTab(t);
+      if (t === "admin" && state.me && state.me.can_admin && window.HackStoreAdmin) {
+        window.HackStoreAdmin.open("overview");
+      }
       return;
     }
     const prodMatch = sp.match(/^prod_(\d{1,12})$/i);
@@ -1651,6 +1696,29 @@
           <button class="btn btn-primary btn-sm" onclick="location.reload()" type="button">Retry</button>
         </div>`;
     }
+  }
+
+  if (window.HackStoreAdmin) {
+    window.HackStoreAdmin.init({
+      api, esc, fmtInr, fmtDate, toast, haptic, confirmAction, openSheet, closeSheet, copyText,
+      getMe: () => state.me,
+      refreshStore: async () => {
+        try {
+          await Promise.all([loadBootstrap(), loadProducts(), loadStock()]);
+          updateHeader();
+        } catch (_) {}
+      },
+      onBadgeUpdate: (info) => {
+        if (!state.me) return;
+        state.me.open_tickets_count = Number(info.open_tickets_count || 0);
+        state.me.pending_payments_count = Number(info.pending_payments_count || 0);
+        if (typeof info.maintenance_mode === "boolean") {
+          if (state.bootstrap) state.bootstrap.maintenance_mode = info.maintenance_mode;
+          updateHeader();
+        }
+        syncAdminNav();
+      },
+    });
   }
 
   boot();
