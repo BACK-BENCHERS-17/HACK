@@ -225,6 +225,25 @@ class MiniAppVerificationTests(unittest.TestCase):
         short = mini_app_api.sanitize_description_html('<tg-emoji emoji-id="9">🔥</tg-emoji>')
         self.assertEqual(short, "🔥")
 
+        # Divider emoji wall collapses to clean hairline <hr>, blockquote styled, spoiler & safe link kept
+        div_line = '<tg-emoji emoji-id="5370897861103854382">〰️</tg-emoji>' * 10
+        rich = (
+            f'<blockquote expandable><b>DRIP CLIENT</b></blockquote>\n\n'
+            f'{div_line}\n\n'
+            f'Visit <a href="https://example.com/apk">Download</a> · '
+            f'<tg-spoiler>Secret</tg-spoiler> · '
+            f'<a href="javascript:alert(1)">Bad</a>'
+        )
+        formatted = mini_app_api.sanitize_description_html(rich)
+        self.assertIn('<blockquote class="desc-quote"><b>DRIP CLIENT</b></blockquote>', formatted)
+        self.assertIn('<hr class="desc-rule">', formatted)
+        self.assertNotIn("5370897861103854382", formatted)
+        self.assertIn('href="https://example.com/apk"', formatted)
+        self.assertIn('class="desc-spoiler"', formatted)
+        self.assertNotIn("javascript:", formatted.lower())
+        preview = mini_app_api._make_short_preview(rich, "Drip Client")
+        self.assertNotIn("〰", preview)
+
     def test_webapp_url_and_menu_button_wiring(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(bot._webapp_url(), "")

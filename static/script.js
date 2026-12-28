@@ -3,8 +3,6 @@
 
   const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
   const initData = tg && typeof tg.initData === "string" ? tg.initData : "";
-  const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const isLowPerf = typeof navigator.hardwareConcurrency === "number" && navigator.hardwareConcurrency > 0 && navigator.hardwareConcurrency <= 2;
 
   function tgSupports(ver) {
     try {
@@ -17,76 +15,13 @@
   function applyTgChrome() {
     if (!tg) return;
     try {
-      if (tgSupports("6.1") && tg.setHeaderColor) tg.setHeaderColor("#0b0b1a");
-      if (tgSupports("6.1") && tg.setBackgroundColor) tg.setBackgroundColor("#0b0b1a");
-      if (tgSupports("7.10") && tg.setBottomBarColor) tg.setBottomBarColor("#0b0b1a");
+      const hdr = getComputedStyle(document.documentElement).getPropertyValue("--header-bg").trim() || "#17212b";
+      const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim() || "#111820";
+      if (tgSupports("6.1") && tg.setHeaderColor) tg.setHeaderColor(hdr);
+      if (tgSupports("6.1") && tg.setBackgroundColor) tg.setBackgroundColor(bg);
+      if (tgSupports("7.10") && tg.setBottomBarColor) tg.setBottomBarColor(hdr);
     } catch (_) {}
   }
-
-  if (isLowPerf) {
-    document.documentElement.classList.add("low-perf");
-  }
-
-  if (tg) {
-    try {
-      tg.ready();
-      tg.expand();
-      applyTgChrome();
-      if (typeof tg.onEvent === "function") {
-        tg.onEvent("themeChanged", applyTgChrome);
-        tg.onEvent("deactivated", () => {
-          state.isPaused = true;
-          stopQrTimer();
-          activeLottieInstances.forEach((a) => { try { a.pause(); } catch (_) {} });
-        });
-        tg.onEvent("activated", () => {
-          state.isPaused = false;
-          if (!reducedMotion) {
-            activeLottieInstances.forEach((a) => { try { a.play(); } catch (_) {} });
-          }
-          if (state.activeOrder && !$("sheet-backdrop").classList.contains("hidden")) {
-            startQrCountdown(state.activeOrder.expires_at);
-          }
-        });
-      }
-    } catch (_) {}
-  }
-
-  function syncBackButton() {
-    if (!tgSupports("6.1") || !tg.BackButton) return;
-    try {
-      const sheetOpen = !$("sheet-backdrop").classList.contains("hidden");
-      if (sheetOpen || state.tab !== "home") tg.BackButton.show();
-      else tg.BackButton.hide();
-    } catch (_) {}
-  }
-
-  function setClosingConfirm(enabled) {
-    if (!tgSupports("6.2")) return;
-    try {
-      if (enabled && tg.enableClosingConfirmation) tg.enableClosingConfirmation();
-      else if (!enabled && tg.disableClosingConfirmation) tg.disableClosingConfirmation();
-    } catch (_) {}
-  }
-
-  function confirmAction(message) {
-    return new Promise((resolve) => {
-      if (tgSupports("6.2") && tg.showConfirm) {
-        try {
-          tg.showConfirm(message, (ok) => resolve(Boolean(ok)));
-          return;
-        } catch (_) {}
-      }
-      resolve(window.confirm(message));
-    });
-  }
-
-  function syncOfflineBanner() {
-    const el = $("offline-banner");
-    if (el) el.classList.toggle("hidden", navigator.onLine !== false);
-  }
-  window.addEventListener("online", syncOfflineBanner);
-  window.addEventListener("offline", syncOfflineBanner);
 
   const state = {
     tab: "home",
@@ -107,20 +42,22 @@
     activeOrder: null,
     searchDebounce: null,
     searchAbort: null,
-    isPaused: false,
   };
 
   // In-memory cache for fetched Telegram custom emoji assets: id -> { format, url, json } | null
   const emojiAssetCache = new Map();
   const emojiInflight = new Map();
   const activeLottieInstances = [];
+  let lottieReadyPromise = null;
 
   const CAT_META = {
-    root: { label: "Root", emojiKey: "shield", fallback: "🛡", cls: "cat-root" },
-    nonroot: { label: "Non-Root", emojiKey: "mobile", fallback: "📱", cls: "cat-nonroot" },
-    ios: { label: "iOS", emojiKey: "apple", fallback: "🍏", cls: "cat-ios" },
-    pc: { label: "PC", emojiKey: "globe", fallback: "🌐", cls: "cat-pc" },
+    root: { label: "Root", emojiKey: "shield", fallback: "🛡" },
+    nonroot: { label: "Non-Root", emojiKey: "mobile", fallback: "📱" },
+    ios: { label: "iOS", emojiKey: "apple", fallback: "🍏" },
+    pc: { label: "PC", emojiKey: "globe", fallback: "🌐" },
   };
+
+  const CHEVRON_SVG = `<svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>`;
 
   const $ = (id) => document.getElementById(id);
 
@@ -151,7 +88,40 @@
     return d.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
   }
 
-  // Render a Telegram custom emoji placeholder (hydrated automatically to exact animated/static sticker)
+  // Ensure FULL lottie.min.js is loaded (supports masks/mattes/expressions used by Telegram .tgs emojis)
+  function ensureLottieLoaded(timeoutMs = 5000) {
+    if (window.lottie && typeof window.lottie.loadAnimation === "function") {
+      return Promise.resolve(true);
+    }
+    if (lottieReadyPromise) return lottieReadyPromise;
+
+    lottieReadyPromise = new Promise((resolve) => {
+      const start = Date.now();
+      let injectedFallback = false;
+
+      const check = () => {
+        if (window.lottie && typeof window.lottie.loadAnimation === "function") {
+          return resolve(true);
+        }
+        const elapsed = Date.now() - start;
+        if (!injectedFallback && elapsed > 1400) {
+          injectedFallback = true;
+          const s = document.createElement("script");
+          s.src = "https://cdn.jsdelivr.net/npm/lottie-web@5.12.2/build/player/lottie.min.js";
+          s.async = true;
+          document.head.appendChild(s);
+        }
+        if (elapsed >= timeoutMs) {
+          lottieReadyPromise = null;
+          return resolve(false);
+        }
+        setTimeout(check, 80);
+      };
+      check();
+    });
+    return lottieReadyPromise;
+  }
+
   function ceHtml(id, fallback = "✨", sizeCls = "") {
     const cleanId = String(id || "").trim();
     const fb = esc(fallback || "✨");
@@ -212,21 +182,28 @@
     return promise;
   }
 
-  function renderAssetInto(el, asset) {
-    if (!el || !asset) return;
-    if (asset.format === "tgs" && asset.json && window.lottie && typeof window.lottie.loadAnimation === "function") {
+  async function renderAssetInto(el, asset) {
+    if (!el || !asset || el.dataset.ceLoaded === "1") return;
+    if (asset.format === "tgs" && asset.json) {
+      const ok = await ensureLottieLoaded();
+      if (!ok || !document.body.contains(el) || el.dataset.ceLoaded === "1") return;
       el.textContent = "";
       el.dataset.ceLoaded = "1";
       try {
         const anim = window.lottie.loadAnimation({
           container: el,
           renderer: "svg",
-          loop: !reducedMotion,
-          autoplay: !reducedMotion,
-          animationData: asset.json,
+          loop: true,
+          autoplay: true,
+          animationData: JSON.parse(JSON.stringify(asset.json)),
+          rendererSettings: {
+            preserveAspectRatio: "xMidYMid meet",
+            progressiveLoad: true,
+          },
         });
         activeLottieInstances.push(anim);
       } catch (_) {
+        el.dataset.ceLoaded = "";
         el.textContent = el.dataset.fallback || "✨";
       }
       return;
@@ -234,13 +211,15 @@
     if (asset.format === "webm" && asset.url) {
       el.textContent = "";
       const v = document.createElement("video");
-      v.className = "tg-ce-media";
       v.src = asset.url;
       v.muted = true;
-      v.loop = !reducedMotion;
-      v.autoplay = !reducedMotion;
+      v.loop = true;
+      v.autoplay = true;
       v.playsInline = true;
+      v.setAttribute("muted", "");
+      v.setAttribute("playsinline", "");
       v.setAttribute("aria-hidden", "true");
+      v.play().catch(() => {});
       el.appendChild(v);
       el.dataset.ceLoaded = "1";
       return;
@@ -248,10 +227,8 @@
     if (asset.format === "img" && asset.url) {
       el.textContent = "";
       const img = document.createElement("img");
-      img.className = "tg-ce-media";
       img.src = asset.url;
       img.alt = "";
-      img.loading = "lazy";
       img.decoding = "async";
       el.appendChild(img);
       el.dataset.ceLoaded = "1";
@@ -276,13 +253,13 @@
     const uniqueIds = Array.from(new Set(nodes.map((n) => n.dataset.emojiId).filter(Boolean)));
     const uncached = uniqueIds.filter((id) => !emojiAssetCache.has(id) && !emojiInflight.has(id));
 
-    // Warm up the server cache in one batched Telegram API call when multiple emojis load
-    if (uncached.length > 1) {
+    // Warm up the server cache in parallel (1 Telegram call + 8 workers)
+    if (uncached.length > 0) {
       try {
         await fetch("/api/custom-emojis/manifest", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ids: uncached.slice(0, 40) }),
+          body: JSON.stringify({ ids: uncached.slice(0, 48) }),
         });
       } catch (_) {}
     }
@@ -291,16 +268,74 @@
       uniqueIds.map(async (eid) => {
         const asset = await fetchEmojiAsset(eid);
         if (!asset) return;
-        nodes
-          .filter((n) => n.dataset.emojiId === eid && document.body.contains(n) && !n.dataset.ceLoaded)
-          .forEach((n) => renderAssetInto(n, asset));
+        const targets = nodes.filter(
+          (n) => n.dataset.emojiId === eid && document.body.contains(n) && !n.dataset.ceLoaded
+        );
+        await Promise.all(targets.map((n) => renderAssetInto(n, asset)));
       })
     );
   }
 
+  if (tg) {
+    try {
+      tg.ready();
+      tg.expand();
+      applyTgChrome();
+      if (typeof tg.onEvent === "function") {
+        tg.onEvent("themeChanged", applyTgChrome);
+        tg.onEvent("deactivated", () => {
+          stopQrTimer();
+          activeLottieInstances.forEach((a) => { try { a.pause(); } catch (_) {} });
+        });
+        tg.onEvent("activated", () => {
+          activeLottieInstances.forEach((a) => { try { a.play(); } catch (_) {} });
+          if (state.activeOrder && !$("sheet-backdrop").classList.contains("hidden")) {
+            startQrCountdown(state.activeOrder.expires_at);
+          }
+        });
+      }
+    } catch (_) {}
+  }
+
+  function syncBackButton() {
+    if (!tgSupports("6.1") || !tg.BackButton) return;
+    try {
+      const sheetOpen = !$("sheet-backdrop").classList.contains("hidden");
+      if (sheetOpen || state.tab !== "home") tg.BackButton.show();
+      else tg.BackButton.hide();
+    } catch (_) {}
+  }
+
+  function setClosingConfirm(enabled) {
+    if (!tgSupports("6.2")) return;
+    try {
+      if (enabled && tg.enableClosingConfirmation) tg.enableClosingConfirmation();
+      else if (!enabled && tg.disableClosingConfirmation) tg.disableClosingConfirmation();
+    } catch (_) {}
+  }
+
+  function confirmAction(message) {
+    return new Promise((resolve) => {
+      if (tgSupports("6.2") && tg.showConfirm) {
+        try {
+          tg.showConfirm(message, (ok) => resolve(Boolean(ok)));
+          return;
+        } catch (_) {}
+      }
+      resolve(window.confirm(message));
+    });
+  }
+
+  function syncOfflineBanner() {
+    const el = $("offline-banner");
+    if (el) el.classList.toggle("hidden", navigator.onLine !== false);
+  }
+  window.addEventListener("online", syncOfflineBanner);
+  window.addEventListener("offline", syncOfflineBanner);
+
   function haptic(kind = "light") {
     try {
-      if (!tg || !tg.HapticFeedback) return;
+      if (!tgSupports("6.1") || !tg.HapticFeedback) return;
       if (kind === "success" || kind === "error" || kind === "warning") {
         tg.HapticFeedback.notificationOccurred(kind);
       } else {
@@ -318,9 +353,8 @@
     box.appendChild(el);
     setTimeout(() => {
       el.style.opacity = "0";
-      el.style.transform = "translateY(-6px)";
-      setTimeout(() => el.remove(), 220);
-    }, 3200);
+      setTimeout(() => el.remove(), 180);
+    }, 3000);
   }
 
   async function copyText(text, label = "Copied!", btnEl = null) {
@@ -339,7 +373,7 @@
       }
       if (btnEl) {
         const prev = btnEl.textContent;
-        btnEl.textContent = "Copied ✓";
+        btnEl.textContent = "Copied";
         setTimeout(() => { btnEl.textContent = prev; }, 1400);
       }
       haptic("success");
@@ -393,7 +427,7 @@
       return data;
     } catch (err) {
       if (err && err.name === "AbortError") {
-        const aborted = new Error(opts.signal && opts.signal.aborted ? "Cancelled" : "Request timed out. Check your connection and retry.");
+        const aborted = new Error(opts.signal && opts.signal.aborted ? "Cancelled" : "Request timed out. Retry.");
         aborted.aborted = true;
         throw aborted;
       }
@@ -485,12 +519,12 @@
       const pill = $("store-status-pill");
       const txt = $("store-status-text");
       if (b.maintenance_mode) {
-        pill.className = "status-pill status-maint";
-        txt.textContent = "MAINTENANCE";
+        pill.className = "status-line status-maint";
+        txt.textContent = "Maintenance";
         $("maintenance-banner").classList.remove("hidden");
       } else {
-        pill.className = "status-pill status-online";
-        txt.textContent = "LIVE 24/7";
+        pill.className = "status-line status-online";
+        txt.textContent = "Online · 24/7";
         $("maintenance-banner").classList.add("hidden");
       }
       if (!initData) {
@@ -512,124 +546,79 @@
     });
     syncBackButton();
     render();
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    window.scrollTo({ top: 0 });
   }
 
-  function productCardHtml(p, idx = 0) {
+  function productRowHtml(p) {
     const inStock = p.total_stock > 0;
     const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "TBA";
-    const bannerCls = ["root", "nonroot", "ios", "pc"].includes(p.type) ? `banner-${p.type}` : "";
-    let mediaHtml = "";
-    if (p.media_url) {
-      mediaHtml = p.media_type === "video"
-        ? `<video src="${esc(safeUrl(p.media_url))}" muted loop playsinline autoplay></video>`
-        : `<img src="${esc(safeUrl(p.media_url))}" alt="${esc(p.name)}" loading="lazy" />`;
-    } else if (p.emoji_id) {
-      mediaHtml = `<div class="banner-emoji-bg">${ceHtml(p.emoji_id, p.emoji_fallback || "🎮", "tg-ce-hero")}</div>`;
-    } else {
-      mediaHtml = `<div class="banner-emoji-bg fallback-only">${esc(p.emoji_fallback || "🎮")}</div>`;
-    }
+    const iconInner = p.media_url
+      ? (p.media_type === "video"
+          ? `<video src="${esc(safeUrl(p.media_url))}" muted loop playsinline autoplay></video>`
+          : `<img src="${esc(safeUrl(p.media_url))}" alt="${esc(p.name)}" loading="lazy" />`)
+      : productCe(p, "tg-ce-lg");
 
     return `
-      <article class="product-card stagger-item" style="--i:${idx}" data-open-product="${p.id}">
-        <div class="product-banner ${bannerCls}">
+      <button class="list-row" data-open-product="${p.id}" type="button">
+        <div class="row-icon">${iconInner}</div>
+        <div class="row-main">
+          <div class="row-title">
+            ${p.media_url ? productCe(p, "tg-ce-sm") : ""}
+            <span>${esc(p.name)}</span>
+          </div>
+          <div class="row-sub">${esc(p.description_text || p.type_label)}</div>
+          <div class="row-meta-inline">
+            <span class="badge ${inStock ? "badge-in" : "badge-out"}">${inStock ? `${p.total_stock} left` : "Out"}</span>
+            <span>${esc(p.type_label)}</span>
+          </div>
+        </div>
+        <div class="row-right">
+          <span class="row-price">${esc(priceText)}</span>
+        </div>
+      </button>`;
+  }
+
+  function productCardHtml(p) {
+    const inStock = p.total_stock > 0;
+    const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "TBA";
+    const mediaHtml = p.media_url
+      ? (p.media_type === "video"
+          ? `<video src="${esc(safeUrl(p.media_url))}" muted loop playsinline autoplay></video>`
+          : `<img src="${esc(safeUrl(p.media_url))}" alt="${esc(p.name)}" loading="lazy" />`)
+      : `<div class="banner-center-emoji">${productCe(p, "tg-ce-banner")}</div>`;
+
+    return `
+      <article class="product-card" data-open-product="${p.id}">
+        <div class="product-banner">
           ${mediaHtml}
-          <span class="badge badge-cat">${esc(p.type_label)}</span>
-          <span class="badge ${inStock ? "badge-in" : "badge-out"}">${inStock ? `${p.total_stock} READY` : "SOLD OUT"}</span>
+          <div class="banner-overlay-badges">
+            <span class="badge badge-dark">${esc(p.type_label)}</span>
+            <span class="badge ${inStock ? "badge-in" : "badge-out"}">${inStock ? `${p.total_stock} in stock` : "Out of stock"}</span>
+          </div>
         </div>
         <div class="product-body">
-          <div class="product-title-row">
+          <div class="product-head">
             <div class="product-name">
-              ${productCe(p, "tg-ce-lg")}
+              ${productCe(p, "tg-ce-md")}
               <span class="product-name-text">${esc(p.name)}</span>
             </div>
             <div class="product-price">${esc(priceText)}</div>
           </div>
-          <p class="product-desc-preview">${esc(p.description_text || "Instant automated key delivery after payment.")}</p>
-          <div class="product-meta-row">
+          <p class="product-preview">${esc(p.description_text || "Instant key delivery after payment.")}</p>
+          <div class="product-foot">
             <div class="meta-pills">
               <span class="badge badge-soft">${p.plans.length} plan${p.plans.length === 1 ? "" : "s"}</span>
               ${p.download_link ? `<span class="badge badge-soft">APK</span>` : ""}
-              ${(p.demo_url || p.has_telegram_demo) ? `<span class="badge badge-soft">DEMO</span>` : ""}
+              ${(p.demo_url || p.has_telegram_demo) ? `<span class="badge badge-soft">Demo</span>` : ""}
             </div>
-            <span class="view-cta">OPEN →</span>
+            ${CHEVRON_SVG}
           </div>
         </div>
       </article>`;
   }
 
-  function renderHome() {
-    const b = state.bootstrap || {};
-    const stats = b.stats || { users: 0, products: 0, available_keys: 0 };
-    const catCounts = (state.stock && state.stock.categories) || {};
-    const featured = (state.allProducts.length ? state.allProducts : state.products).slice(0, 6);
-    const firstName = state.me ? state.me.first_name : "Gamer";
-
-    return `
-      <section class="hero-card stagger-item" style="--i:0">
-        <div class="hero-eyebrow">${uiCe("fire", "🔥")} INSTANT AUTOMATED DELIVERY</div>
-        <h1 class="hero-title">Welcome, ${esc(firstName)}</h1>
-        <p class="hero-sub">Root, Non-Root, iOS &amp; PC panels with real-time stock, video demos, and instant key delivery.</p>
-        <div class="hero-actions">
-          <button class="btn btn-cta btn-sm" data-action="go-store" type="button">${uiCe("cart", "🛒")} Explore Store</button>
-          ${b.setup_video_url || b.how_to_video ? `<button class="btn btn-ghost btn-sm" data-action="open-setup" type="button">${uiCe("rocket", "🚀")} Setup Guide</button>` : ""}
-          <button class="btn btn-ghost btn-sm" data-action="open-stock" type="button">${uiCe("stock", "📦")} Live Stock</button>
-        </div>
-        <div class="hero-stats">
-          <div class="stat-mini"><strong>${Number(stats.products || 0)}</strong><span>Panels</span></div>
-          <div class="stat-mini"><strong>${Number(stats.available_keys || 0)}</strong><span>Keys Ready</span></div>
-          <div class="stat-mini"><strong>${Number(stats.users || 0)}</strong><span>Members</span></div>
-        </div>
-      </section>
-
-      <div class="section-head">
-        <h2 class="section-title">${uiCe("sparkle", "✨")} Categories</h2>
-        <button class="section-link" data-action="go-store" type="button">See all →</button>
-      </div>
-      <div class="cat-grid">
-        ${Object.entries(CAT_META).map(([key, meta], i) => {
-          const info = catCounts[key] || { products: 0, keys: 0 };
-          return `
-            <button class="cat-card stagger-item" style="--i:${i + 1}" data-cat-jump="${key}" type="button">
-              <div class="cat-icon ${meta.cls}">${uiCe(meta.emojiKey, meta.fallback, "tg-ce-lg")}</div>
-              <div>
-                <div class="cat-name">${meta.label}</div>
-                <div class="cat-count">${info.products} panels · ${info.keys} keys</div>
-              </div>
-            </button>`;
-        }).join("")}
-      </div>
-
-      <div class="quick-row stagger-item" style="--i:3">
-        <button class="quick-tile" data-action="open-setup" type="button">
-          ${uiCe("rocket", "🚀", "tg-ce-lg")}
-          <span>Setup Guide</span>
-        </button>
-        <button class="quick-tile" data-action="open-downloads" type="button">
-          ${uiCe("disk", "📀", "tg-ce-lg")}
-          <span>Downloads</span>
-        </button>
-        <button class="quick-tile" data-action="open-support" type="button">
-          ${uiCe("contact", "📞", "tg-ce-lg")}
-          <span>Support</span>
-        </button>
-      </div>
-
-      <div class="section-head">
-        <h2 class="section-title">${uiCe("game", "🎮")} Featured Panels</h2>
-        <button class="section-link" data-action="go-store" type="button">Browse all →</button>
-      </div>
-      <div class="product-list">
-        ${featured.length ? featured.map((p, idx) => productCardHtml(p, idx)).join("") : `
-          <div class="empty-state">
-            <div class="empty-icon">${uiCe("stock", "📦", "tg-ce-xl")}</div>
-            <h3>No panels listed yet</h3>
-            <p>Admin will publish panels here shortly.</p>
-          </div>`}
-      </div>`;
-  }
-
-  function renderStore() {
+  function categoryPillsHtml(activeCat, isJump = false) {
+    const attr = isJump ? "data-cat-jump" : "data-cat-filter";
     const pills = [
       ["all", "All", "sparkle", "✨"],
       ["root", "Root", "shield", "🛡"],
@@ -638,24 +627,100 @@
       ["pc", "PC", "globe", "🌐"],
     ];
     return `
-      <div class="search-box">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input id="store-search" class="search-input" type="search" placeholder="Search panels (Root, Non-Root, iOS, PC)…" value="${esc(state.search)}" aria-label="Search panels" />
-      </div>
       <div class="chips-row">
         ${pills.map(([k, lbl, ek, fb]) => `
-          <button class="chip-btn ${state.category === k ? "active" : ""}" data-cat-filter="${k}" type="button">
-            ${uiCe(ek, fb)}<span>${lbl}</span>
+          <button class="chip-btn ${activeCat === k ? "active" : ""}" ${attr}="${k}" type="button">
+            ${uiCe(ek, fb, "tg-ce-sm")}<span>${lbl}</span>
           </button>
         `).join("")}
+      </div>`;
+  }
+
+  function renderHome() {
+    const b = state.bootstrap || {};
+    const stats = b.stats || { users: 0, products: 0, available_keys: 0 };
+    const featured = (state.allProducts.length ? state.allProducts : state.products).slice(0, 6);
+
+    return `
+      <div class="search-box">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="home-search" class="search-input" type="search" placeholder="Search panels…" aria-label="Search panels" />
       </div>
+
+      ${categoryPillsHtml("all", true)}
+
+      <div class="summary-strip">
+        <div class="summary-info">
+          <div class="summary-title">${uiCe("store", "🏪", "tg-ce-sm")} ${esc(b.brand_name || "Hack Store")}</div>
+          <div class="summary-sub num">${Number(stats.products || 0)} panels · ${Number(stats.available_keys || 0)} keys ready · ${Number(stats.users || 0)} users</div>
+        </div>
+        ${b.setup_video_url || b.how_to_video ? `<button class="btn btn-secondary btn-sm" data-action="open-setup" type="button">Setup Video</button>` : ""}
+      </div>
+
+      <div class="section-head">
+        <h2 class="section-label">Panels</h2>
+        <button class="section-link" data-action="go-store" type="button">See all</button>
+      </div>
+      ${featured.length ? `<div class="group-card">${featured.map(productRowHtml).join("")}</div>` : `
+        <div class="empty-state">
+          <div class="empty-icon">${uiCe("stock", "📦", "tg-ce-xl")}</div>
+          <h3>No panels yet</h3>
+          <p>Admin will publish panels here shortly.</p>
+        </div>`}
+
+      <div class="section-head">
+        <h2 class="section-label">Quick Access</h2>
+      </div>
+      <div class="group-card">
+        <button class="list-row" data-action="open-stock" type="button">
+          <div class="row-icon icon-sm">${uiCe("stock", "📦", "tg-ce-md")}</div>
+          <div class="row-main">
+            <div class="row-title">Live Stock</div>
+            <div class="row-sub">Check available keys by plan</div>
+          </div>
+          ${CHEVRON_SVG}
+        </button>
+        <button class="list-row" data-action="open-setup" type="button">
+          <div class="row-icon icon-sm">${uiCe("rocket", "🚀", "tg-ce-md")}</div>
+          <div class="row-main">
+            <div class="row-title">Setup Guide</div>
+            <div class="row-sub">How to install &amp; activate</div>
+          </div>
+          ${CHEVRON_SVG}
+        </button>
+        <button class="list-row" data-action="open-downloads" type="button">
+          <div class="row-icon icon-sm">${uiCe("disk", "📀", "tg-ce-md")}</div>
+          <div class="row-main">
+            <div class="row-title">Downloads &amp; APKs</div>
+            <div class="row-sub">Latest files &amp; channel link</div>
+          </div>
+          ${CHEVRON_SVG}
+        </button>
+        <button class="list-row" data-action="open-support" type="button">
+          <div class="row-icon icon-sm">${uiCe("contact", "📞", "tg-ce-md")}</div>
+          <div class="row-main">
+            <div class="row-title">Support</div>
+            <div class="row-sub">${esc(b.support_user || "Contact admin")}</div>
+          </div>
+          ${CHEVRON_SVG}
+        </button>
+      </div>`;
+  }
+
+  function renderStore() {
+    return `
+      <div class="search-box">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="store-search" class="search-input" type="search" placeholder="Search panels, root, iOS, PC…" value="${esc(state.search)}" aria-label="Search panels" />
+      </div>
+      ${categoryPillsHtml(state.category, false)}
       <div id="store-results" class="product-list">
-        ${state.products.length ? state.products.map((p, idx) => productCardHtml(p, idx)).join("") : `
+        ${state.products.length ? state.products.map(productCardHtml).join("") : `
           <div class="empty-state">
             <div class="empty-icon">${uiCe("search", "🔍", "tg-ce-xl")}</div>
             <h3>No matching panels</h3>
             <p>Try clearing your search or switching category.</p>
-            <button class="btn btn-ghost btn-sm" data-action="clear-filters" type="button">Reset Filters</button>
+            <button class="btn btn-secondary btn-sm" data-action="clear-filters" type="button">Reset Filters</button>
           </div>`}
       </div>`;
   }
@@ -665,8 +730,8 @@
       return `
         <div class="empty-state">
           <div class="empty-icon">${uiCe("session", "🔐", "tg-ce-xl")}</div>
-          <h3>Telegram Sign-In Required</h3>
-          <p>Open this Mini App inside Telegram to view and copy your purchased keys.</p>
+          <h3>Open inside Telegram</h3>
+          <p>Your purchased keys are tied securely to your Telegram account.</p>
         </div>`;
     }
     if (!state.keys.length) {
@@ -674,35 +739,35 @@
         <div class="empty-state">
           <div class="empty-icon">${uiCe("key", "🔓", "tg-ce-xl")}</div>
           <h3>No keys yet</h3>
-          <p>Purchase any panel from the store and your keys will appear here instantly.</p>
-          <button class="btn btn-primary btn-sm" data-action="go-store" type="button">${uiCe("cart", "🛒")} Browse Store</button>
+          <p>Keys you buy will appear here instantly.</p>
+          <button class="btn btn-primary btn-sm" data-action="go-store" type="button">Browse Store</button>
         </div>`;
     }
     const now = Date.now();
     return `
       <div class="section-head" style="margin-top:2px;">
-        <h2 class="section-title">${uiCe("key", "🔓")} My Keys (${state.keysTotal})</h2>
-        <button class="section-link" data-action="refresh-keys" type="button">Refresh ↻</button>
+        <h2 class="section-label">My Keys (${state.keysTotal})</h2>
+        <button class="section-link" data-action="refresh-keys" type="button">Refresh</button>
       </div>
-      ${state.keys.map((k, idx) => {
+      ${state.keys.map((k) => {
         const expTime = k.expiry_date ? new Date(k.expiry_date).getTime() : 0;
         const active = !expTime || expTime > now;
         return `
-          <div class="key-card stagger-item" style="--i:${idx}">
-            <div class="key-head">
+          <div class="card">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;margin-bottom:9px;">
               <div>
-                <div class="key-prod">${esc(k.name)}</div>
-                <div class="key-dur">${esc(k.duration || "License Key")}</div>
+                <div style="font-weight:600;font-size:15.5px;">${esc(k.name)}</div>
+                <div class="muted">${esc(k.duration || "License Key")}</div>
               </div>
-              <span class="badge ${active ? "badge-in" : "badge-out"}">${active ? "ACTIVE" : "EXPIRED"}</span>
+              <span class="badge ${active ? "badge-in" : "badge-out"}">${active ? "Active" : "Expired"}</span>
             </div>
             <div class="key-code-box">
               <span>${esc(k.key_value)}</span>
-              <button class="btn btn-primary btn-sm" data-copy="${esc(k.key_value)}" data-copy-msg="Key copied!" type="button">Copy</button>
+              <button class="btn btn-primary btn-sm" data-copy="${esc(k.key_value)}" data-copy-msg="Key copied" type="button">Copy</button>
             </div>
             <div class="key-foot">
-              <span>Expires: ${esc(fmtDate(k.expiry_date))}</span>
-              ${k.download_link ? `<button class="section-link" data-open-url="${esc(safeUrl(k.download_link))}" type="button">Download APK ↗</button>` : ""}
+              <span>Expires ${esc(fmtDate(k.expiry_date))}</span>
+              ${k.download_link ? `<button class="section-link" data-open-url="${esc(safeUrl(k.download_link))}" type="button">Download APK</button>` : ""}
             </div>
           </div>`;
       }).join("")}`;
@@ -710,45 +775,45 @@
 
   function renderWallet() {
     const bal = state.me ? state.me.balance_paise : 0;
-    const gw = state.bootstrap && state.bootstrap.payment_gateway === "razorpay" ? "Razorpay UPI QR" : "Instant UPI QR";
+    const gw = state.bootstrap && state.bootstrap.payment_gateway === "razorpay" ? "Razorpay UPI QR" : "UPI QR";
     const presets = [100, 200, 500, 1000];
     return `
-      <section class="wallet-hero stagger-item" style="--i:0">
-        <div class="wallet-label">Available Wallet Balance</div>
+      <section class="wallet-card">
+        <div class="wallet-label">Wallet Balance</div>
         <div class="wallet-amount">${esc(fmtInr(bal))}</div>
-        <div class="wallet-sub">One-tap instant key delivery · ${esc(gw)}</div>
+        <div class="wallet-sub">Instant checkout · ${esc(gw)}</div>
       </section>
 
-      <div class="card stagger-item" style="--i:1">
-        <h3 class="card-title">${uiCe("money", "💰")} Add Balance</h3>
+      <div class="card">
+        <h3 class="card-title">${uiCe("money", "💰", "tg-ce-sm")} Add Balance</h3>
         <div class="amount-grid">
           ${presets.map((amt) => `
             <button class="amount-pill ${Number(state.topupRupees) === amt ? "active" : ""}" data-topup-preset="${amt}" type="button">₹${amt}</button>
           `).join("")}
         </div>
         <div class="input-row" style="margin-bottom:10px;">
-          <input id="topup-custom-input" class="field-input" type="number" inputmode="numeric" autocomplete="off" min="10" max="50000" step="1" placeholder="Custom amount (₹10 – ₹50,000)" value="${esc(state.topupRupees)}" aria-label="Top-up amount in rupees" />
+          <input id="topup-custom-input" class="field-input" type="number" inputmode="numeric" autocomplete="off" min="10" max="50000" step="1" placeholder="Amount in ₹ (10 – 50,000)" value="${esc(state.topupRupees)}" aria-label="Amount in rupees" />
         </div>
-        <button class="btn btn-success btn-block" data-action="create-topup-qr" type="button" ${!initData ? "disabled" : ""}>
-          ${initData ? `${uiCe("card", "💳")} Generate Payment QR` : "Open in Telegram to Top Up"}
+        <button class="btn btn-primary btn-block" data-action="create-topup-qr" type="button" ${!initData ? "disabled" : ""}>
+          ${initData ? "Generate Payment QR" : "Open in Telegram to Top Up"}
         </button>
       </div>
 
-      <div class="card stagger-item" style="--i:2">
-        <h3 class="card-title">${uiCe("promo", "🎟")} Redeem Promo Code</h3>
+      <div class="card">
+        <h3 class="card-title">${uiCe("promo", "🎟", "tg-ce-sm")} Promo Code</h3>
         <div class="input-row">
-          <input id="promo-input" class="field-input" type="text" autocomplete="off" autocapitalize="characters" placeholder="Enter promo code" maxlength="64" style="text-transform:uppercase;" aria-label="Promo code" />
-          <button class="btn btn-primary" data-action="redeem-promo" type="button" ${!initData ? "disabled" : ""}>Apply</button>
+          <input id="promo-input" class="field-input" type="text" autocomplete="off" autocapitalize="characters" placeholder="Enter code" maxlength="64" style="text-transform:uppercase;" aria-label="Promo code" />
+          <button class="btn btn-secondary" data-action="redeem-promo" type="button" ${!initData ? "disabled" : ""}>Apply</button>
         </div>
       </div>
 
       ${state.me && state.me.is_reseller ? `
-        <div class="card stagger-item" style="--i:3;border-color:rgba(245,158,11,0.45);">
+        <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;">
-            <strong>${uiCe("admin", "👑")} Reseller Perk Active</strong>
+            <strong style="display:inline-flex;align-items:center;gap:6px;">${uiCe("admin", "👑", "tg-ce-sm")} Reseller Discount</strong>
             <span class="badge badge-gold">${esc(state.me.reseller_discount)}% OFF</span>
           </div>
-          <p class="muted" style="margin:6px 0 0;">Discounted pricing applies automatically at checkout.</p>
+          <p class="muted" style="margin:6px 0 0;">Applied automatically to all plans.</p>
         </div>` : ""}`;
   }
 
@@ -759,13 +824,13 @@
       ? `<img src="${esc(safeUrl(me.photo_url))}" alt="Avatar" />`
       : esc(initials);
     return `
-      <section class="profile-hero stagger-item" style="--i:0">
+      <section class="profile-head">
         <div class="avatar">${avatarHtml}</div>
         <div style="min-width:0;flex:1;">
-          <div class="profile-name">${esc(me ? me.first_name : "Guest Preview")}</div>
-          <div class="profile-sub">${me ? `${me.username ? `@${esc(me.username)} · ` : ""}ID ${esc(me.user_id)}` : "Open inside Telegram for full account"}</div>
+          <div class="profile-name">${esc(me ? me.first_name : "Guest")}</div>
+          <div class="profile-sub">${me ? `${me.username ? `@${esc(me.username)} · ` : ""}ID ${esc(me.user_id)}` : "Open inside Telegram for account details"}</div>
           ${me ? `<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap;">
-            <button class="badge badge-soft" data-copy="${esc(me.user_id)}" data-copy-msg="User ID copied!" type="button">Copy ID</button>
+            <button class="badge badge-soft" data-copy="${esc(me.user_id)}" data-copy-msg="User ID copied" type="button" style="border:none;">Copy ID</button>
             ${me.is_reseller ? `<span class="badge badge-gold">Reseller ${esc(me.reseller_discount)}%</span>` : ""}
             ${me.is_admin ? `<span class="badge badge-in">Admin</span>` : ""}
           </div>` : ""}
@@ -773,49 +838,54 @@
       </section>
 
       ${me ? `
-        <div class="stats-grid-4 stagger-item" style="--i:1">
-          <div class="stat-box"><strong>${esc(fmtInr(me.total_spent_paise))}</strong><span>Total Spent</span></div>
-          <div class="stat-box"><strong>${Number(me.keys_count || 0)}</strong><span>Keys Owned</span></div>
-          <div class="stat-box"><strong>${Number(me.total_referrals || 0)}</strong><span>Referrals</span></div>
-          <div class="stat-box"><strong>${esc(fmtInr(me.referral_earnings_paise))}</strong><span>Referral Earned</span></div>
+        <div class="stats-row">
+          <div class="stat-cell"><span class="stat-val">${esc(fmtInr(me.total_spent_paise))}</span><span class="stat-lbl">Total Spent</span></div>
+          <div class="stat-cell"><span class="stat-val">${Number(me.keys_count || 0)}</span><span class="stat-lbl">Keys Owned</span></div>
+          <div class="stat-cell"><span class="stat-val">${Number(me.total_referrals || 0)}</span><span class="stat-lbl">Referrals</span></div>
+          <div class="stat-cell"><span class="stat-val">${esc(fmtInr(me.referral_earnings_paise))}</span><span class="stat-lbl">Referral Earned</span></div>
         </div>
         ${me.referral_link ? `
-          <div class="card stagger-item" style="--i:2">
-            <h3 class="card-title">${uiCe("gift", "🎁")} Invite &amp; Earn</h3>
-            <p class="muted" style="margin:0 0 10px;">Share your link with friends to track referrals and earn rewards.</p>
-            <div class="key-code-box" style="margin-bottom:9px;">
+          <div class="card">
+            <h3 class="card-title">${uiCe("gift", "🎁", "tg-ce-sm")} Referral Link</h3>
+            <div class="key-code-box" style="margin-bottom:10px;">
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(me.referral_link)}</span>
             </div>
             <div class="row-actions">
-              <button class="btn btn-ghost btn-sm" data-copy="${esc(me.referral_link)}" data-copy-msg="Referral link copied!" type="button">Copy Link</button>
-              <button class="btn btn-primary btn-sm" data-action="share-referral" type="button">Share on Telegram</button>
+              <button class="btn btn-secondary btn-sm" data-copy="${esc(me.referral_link)}" data-copy-msg="Link copied" type="button">Copy Link</button>
+              <button class="btn btn-primary btn-sm" data-action="share-referral" type="button">Share</button>
             </div>
           </div>` : ""}` : ""}
 
-      <div class="card stagger-item" style="--i:3">
-        <h3 class="card-title">${uiCe("trophy", "🏆")} Top Buyers</h3>
+      <div class="card">
+        <h3 class="card-title">${uiCe("trophy", "🏆", "tg-ce-sm")} Top Buyers</h3>
         ${state.leaderboard.length ? state.leaderboard.slice(0, 5).map((u) => `
           <div class="leader-row">
             <div style="display:flex;align-items:center;gap:6px;">
-              <span class="leader-rank">#${u.rank}</span>
+              <span class="leader-rank">${u.rank}.</span>
               <span>${esc(u.first_name)}</span>
             </div>
-            <strong class="text-success">${esc(fmtInr(u.total_spent_paise))}</strong>
-          </div>`).join("") : `<p class="muted" style="margin:0;">Leaderboard updates automatically after purchases.</p>`}
+            <span class="leader-amt">${esc(fmtInr(u.total_spent_paise))}</span>
+          </div>`).join("") : `<p class="muted" style="margin:0;">No purchases yet.</p>`}
       </div>
 
-      <div class="card stagger-item" style="--i:4">
-        <h3 class="card-title">${uiCe("chat", "💬")} Support Ticket</h3>
-        <textarea id="ticket-msg" class="field-textarea" placeholder="Describe your issue or order ID..." maxlength="1500" aria-label="Support message"></textarea>
+      <div class="card">
+        <h3 class="card-title">${uiCe("chat", "💬", "tg-ce-sm")} Support Ticket</h3>
+        <textarea id="ticket-msg" class="field-textarea" placeholder="Write your message or order ID…" maxlength="1500" aria-label="Support message"></textarea>
         <div class="row-actions" style="margin-top:9px;">
           <button class="btn btn-primary btn-sm" data-action="send-ticket" type="button" ${!initData ? "disabled" : ""}>Send Ticket</button>
-          <button class="btn btn-ghost btn-sm" data-action="open-support" type="button">Direct Support</button>
+          <button class="btn btn-secondary btn-sm" data-action="open-support" type="button">Message Support</button>
         </div>
       </div>
 
-      <div class="row-actions">
-        <button class="btn btn-ghost btn-sm" data-action="open-faq" type="button">FAQ</button>
-        <button class="btn btn-ghost btn-sm" data-action="open-tos" type="button">Terms</button>
+      <div class="group-card">
+        <button class="list-row" data-action="open-faq" type="button" style="min-height:48px;">
+          <div class="row-main"><div class="row-title" style="font-size:15px;">FAQ</div></div>
+          ${CHEVRON_SVG}
+        </button>
+        <button class="list-row" data-action="open-tos" type="button" style="min-height:48px;">
+          <div class="row-main"><div class="row-title" style="font-size:15px;">Terms of Service</div></div>
+          ${CHEVRON_SVG}
+        </button>
       </div>`;
   }
 
@@ -830,6 +900,18 @@
     else container.innerHTML = renderProfile();
 
     hydrateCustomEmojis(container);
+
+    const homeSearch = $("home-search");
+    if (homeSearch) {
+      homeSearch.addEventListener("keydown", async (e) => {
+        if (e.key === "Enter") {
+          state.search = homeSearch.value;
+          state.category = "all";
+          await loadProducts();
+          setActiveTab("store");
+        }
+      });
+    }
 
     const searchInput = $("store-search");
     if (searchInput) {
@@ -850,7 +932,7 @@
             const box = $("store-results");
             if (box) {
               cleanupLottie(box);
-              box.innerHTML = state.products.length ? state.products.map((p, i) => productCardHtml(p, i)).join("") : `
+              box.innerHTML = state.products.length ? state.products.map(productCardHtml).join("") : `
                 <div class="empty-state">
                   <div class="empty-icon">${uiCe("search", "🔍", "tg-ce-xl")}</div>
                   <h3>No matching panels</h3>
@@ -873,30 +955,33 @@
     const firstInStock = p.plans.find((pl) => pl.stock > 0) || p.plans[0] || null;
     state.selectedPlanId = firstInStock ? firstInStock.id : null;
 
-    const mediaBlock = p.media_url
-      ? (p.media_type === "video"
-          ? `<video class="sheet-media" src="${esc(safeUrl(p.media_url))}" controls playsinline></video>`
-          : `<img class="sheet-media" src="${esc(safeUrl(p.media_url))}" alt="${esc(p.name)}" />`)
-      : "";
+    let mediaBlock = "";
+    if (p.media_url) {
+      mediaBlock = p.media_type === "video"
+        ? `<video class="sheet-media" src="${esc(safeUrl(p.media_url))}" controls playsinline></video>`
+        : `<img class="sheet-media" src="${esc(safeUrl(p.media_url))}" alt="${esc(p.name)}" />`;
+    } else if (p.emoji_id) {
+      mediaBlock = `<div class="sheet-emoji-hero">${ceHtml(p.emoji_id, p.emoji_fallback || "🎮", "tg-ce-banner")}</div>`;
+    }
 
     const actionLinks = [];
     if (p.demo_url) {
-      actionLinks.push(`<button class="btn btn-ghost btn-sm" data-open-url="${esc(safeUrl(p.demo_url))}" type="button">▶ Watch Demo</button>`);
+      actionLinks.push(`<button class="btn btn-secondary btn-sm" data-open-url="${esc(safeUrl(p.demo_url))}" type="button">Watch Demo</button>`);
     }
     if (p.download_link) {
-      actionLinks.push(`<button class="btn btn-ghost btn-sm" data-open-url="${esc(safeUrl(p.download_link))}" type="button">${uiCe("disk", "📀")} Download APK</button>`);
+      actionLinks.push(`<button class="btn btn-secondary btn-sm" data-open-url="${esc(safeUrl(p.download_link))}" type="button">Download APK</button>`);
     }
 
     const bodyHtml = `
       ${mediaBlock}
-      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px;">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
         <span class="badge badge-soft">${esc(p.type_label)}</span>
-        <span class="badge ${p.total_stock > 0 ? "badge-in" : "badge-out"}">${p.total_stock > 0 ? `${p.total_stock} Keys Ready` : "Out of Stock"}</span>
+        <span class="badge ${p.total_stock > 0 ? "badge-in" : "badge-out"}">${p.total_stock > 0 ? `${p.total_stock} in stock` : "Out of stock"}</span>
         ${state.me && state.me.is_reseller && state.me.reseller_discount > 0 ? `<span class="badge badge-gold">-${esc(state.me.reseller_discount)}% Reseller</span>` : ""}
       </div>
-      ${actionLinks.length ? `<div class="row-actions" style="margin:10px 0;">${actionLinks.join("")}</div>` : ""}
+      ${actionLinks.length ? `<div class="row-actions" style="margin-bottom:10px;">${actionLinks.join("")}</div>` : ""}
       <div class="rich-desc">${p.description_html || "Instant key delivery after payment."}</div>
-      <div style="font-family:var(--font-ui);font-size:12.5px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;margin-bottom:8px;">Select Duration Plan</div>
+      <div class="section-label" style="margin:0 2px 8px;">Select Plan</div>
       <div class="plan-list" id="sheet-plan-list">
         ${p.plans.length ? p.plans.map((pl) => {
           const disc = discountedPaise(pl.price_paise);
@@ -905,20 +990,23 @@
           const sel = pl.id === state.selectedPlanId;
           return `
             <div class="plan-item ${sel ? "selected" : ""} ${out ? "out" : ""}" data-select-plan="${pl.id}" data-out="${out ? "1" : "0"}" role="button" tabindex="${out ? "-1" : "0"}">
-              <div>
-                <div class="plan-dur">${esc(pl.duration)}</div>
-                <div class="plan-stock">${out ? "Out of stock" : `${pl.stock} available`}</div>
+              <div class="plan-left">
+                <span class="plan-radio" aria-hidden="true"></span>
+                <div>
+                  <div class="plan-dur">${esc(pl.duration)}</div>
+                  <div class="plan-stock">${out ? "Out of stock" : `${pl.stock} available`}</div>
+                </div>
               </div>
               <div class="plan-price-wrap">
                 ${hasDisc ? `<span class="plan-strike">${esc(fmtInr(pl.price_paise))}</span>` : ""}
                 <span class="plan-price">${esc(fmtInr(disc))}</span>
               </div>
             </div>`;
-        }).join("") : `<p class="muted">No plans configured yet for this panel.</p>`}
+        }).join("") : `<div style="padding:14px;" class="muted">No plans added yet for this panel.</div>`}
       </div>`;
 
     openSheet({
-      titleHtml: `${productCe(p, "tg-ce-lg")}<span>${esc(p.name)}</span>`,
+      titleHtml: `${productCe(p, "tg-ce-md")}<span>${esc(p.name)}</span>`,
       bodyHtml,
       footerHtml: buildProductFooter(p),
     });
@@ -927,12 +1015,12 @@
   function buildProductFooter(p) {
     const plan = p.plans.find((pl) => pl.id === state.selectedPlanId);
     if (!plan || plan.stock <= 0) {
-      return `<button class="btn btn-ghost btn-block" disabled type="button">Currently Out of Stock</button>`;
-    }
-    if (!initData) {
-      return `<button class="btn btn-cta btn-block" type="button" data-action="prompt-tg">Open in Telegram to Buy (${esc(fmtInr(discountedPaise(plan.price_paise)))})</button>`;
+      return `<button class="btn btn-secondary btn-block" disabled type="button">Out of Stock</button>`;
     }
     const price = discountedPaise(plan.price_paise);
+    if (!initData) {
+      return `<button class="btn btn-primary btn-block" type="button" data-action="prompt-tg">Open in Telegram to Buy (${esc(fmtInr(price))})</button>`;
+    }
     const bal = state.me ? state.me.balance_paise : 0;
     const canWallet = bal >= price;
     return `
@@ -940,8 +1028,8 @@
         <button class="btn btn-success" data-pay-wallet="${plan.id}" type="button" ${canWallet ? "" : "disabled"}>
           Wallet (${esc(fmtInr(bal))})
         </button>
-        <button class="btn btn-cta" data-pay-qr="${plan.id}" type="button">
-          Pay QR · ${esc(fmtInr(price))}
+        <button class="btn btn-primary" data-pay-qr="${plan.id}" type="button">
+          Pay ${esc(fmtInr(price))}
         </button>
       </div>`;
   }
@@ -949,24 +1037,24 @@
   function showDeliveredKeySheet(data) {
     haptic("success");
     const dlBtn = data.download_link
-      ? `<button class="btn btn-ghost btn-block" data-open-url="${esc(safeUrl(data.download_link))}" type="button">${uiCe("disk", "📀")} Download APK</button>`
+      ? `<button class="btn btn-secondary btn-block" data-open-url="${esc(safeUrl(data.download_link))}" type="button">Download APK</button>`
       : "";
     openSheet({
-      titleHtml: `${uiCe("success", "✅", "tg-ce-lg")}<span>Key Delivered!</span>`,
+      titleHtml: `${uiCe("success", "✅", "tg-ce-md")}<span>Key Delivered</span>`,
       bodyHtml: `
         <div style="text-align:center;margin-bottom:14px;">
           <div style="display:flex;justify-content:center;margin-bottom:8px;">${uiCe("success", "✅", "tg-ce-xl")}</div>
-          <div style="font-family:var(--font-ui);font-size:17px;font-weight:700;">${esc(data.product || "Panel")}</div>
+          <div style="font-size:17px;font-weight:700;">${esc(data.product || "Panel")}</div>
           <div class="muted">${esc(data.duration || "")} · Expires ${esc(fmtDate(data.expiry))}</div>
         </div>
-        <div class="key-code-box" style="padding:13px;font-size:13px;justify-content:center;text-align:center;">
+        <div class="key-code-box" style="padding:13px;justify-content:center;text-align:center;">
           <span>${esc(data.key)}</span>
         </div>
         <p class="muted" style="text-align:center;margin:10px 0 0;">Saved permanently in your Keys tab.</p>`,
       footerHtml: `
-        <button class="btn btn-success btn-block" data-copy="${esc(data.key)}" data-copy-msg="Key copied!" type="button">Copy Key</button>
+        <button class="btn btn-success btn-block" data-copy="${esc(data.key)}" data-copy-msg="Key copied" type="button">Copy Key</button>
         ${dlBtn}
-        <button class="btn btn-ghost btn-block" data-action="view-my-keys" type="button">View All Keys</button>`,
+        <button class="btn btn-secondary btn-block" data-action="view-my-keys" type="button">View Keys</button>`,
     });
   }
 
@@ -975,24 +1063,24 @@
     stopQrTimer();
     const upi = safeUrl(order.upi_uri);
     openSheet({
-      title: order.order_type === "FUND" ? "Wallet Top-Up QR" : "Scan & Pay QR",
+      title: order.order_type === "FUND" ? "Wallet Top-Up" : "Scan & Pay",
       bodyHtml: `
         <div class="qr-wrap">
-          <div class="qr-timer">${uiCe("time", "⌛")} <span id="qr-countdown">15:00</span></div>
-          <div style="font-family:var(--font-display);font-size:24px;color:#fde68a;">${esc(fmtInr(order.amount_paise))}</div>
+          <div class="qr-timer">${uiCe("time", "⌛", "tg-ce-sm")} <span id="qr-countdown">15:00</span></div>
+          <div style="font-size:26px;font-weight:700;" class="num">${esc(fmtInr(order.amount_paise))}</div>
           <div class="muted">${esc(order.label || order.payee_name || "UPI Payment")}</div>
           <div class="qr-frame">
-            <img src="data:image/png;base64,${esc(order.qr_image_b64)}" alt="UPI QR Code" />
+            <img src="data:image/png;base64,${esc(order.qr_image_b64)}" alt="Payment QR Code" />
           </div>
           <div class="key-code-box" style="width:100%;margin-bottom:8px;">
             <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(order.order_id)}</span>
-            <button class="btn btn-ghost btn-sm" data-copy="${esc(order.order_id)}" data-copy-msg="Order ID copied!" type="button">Copy ID</button>
+            <button class="btn btn-secondary btn-sm" data-copy="${esc(order.order_id)}" data-copy-msg="Order ID copied" type="button">Copy</button>
           </div>
-          <div id="qr-status-msg" class="muted">After paying, tap <strong>Verify Payment</strong> below.</div>
+          <div id="qr-status-msg" class="muted">After paying, tap Verify Payment below.</div>
         </div>`,
       footerHtml: `
-        ${upi ? `<button class="btn btn-ghost btn-block" data-open-url="${esc(upi)}" type="button">Open UPI App</button>` : ""}
-        <button class="btn btn-success btn-block" id="verify-qr-btn" data-verify-order="${esc(order.order_id)}" type="button">I've Paid · Verify Payment</button>`,
+        ${upi ? `<button class="btn btn-secondary btn-block" data-open-url="${esc(upi)}" type="button">Open UPI App</button>` : ""}
+        <button class="btn btn-primary btn-block" id="verify-qr-btn" data-verify-order="${esc(order.order_id)}" type="button">I've Paid · Verify Payment</button>`,
       lockClose: true,
       onOpen: () => startQrCountdown(order.expires_at),
     });
@@ -1008,7 +1096,7 @@
       if (!confirmed) return;
     }
     btn.disabled = true;
-    btn.innerHTML = `<span class="spin"></span> Purchasing…`;
+    btn.innerHTML = `<span class="spin"></span> Processing…`;
     try {
       const res = await api("/api/purchase/wallet", {
         method: "POST",
@@ -1040,7 +1128,6 @@
     } finally {
       btn.disabled = false;
       btn.innerHTML = prev;
-      hydrateCustomEmojis(btn);
     }
   }
 
@@ -1065,7 +1152,7 @@
         haptic("success");
         if (state.me && res.balance_paise != null) state.me.balance_paise = res.balance_paise;
         updateHeader();
-        toast(`Added ${fmtInr(res.amount_paise)} to wallet!`, "success");
+        toast(`Added ${fmtInr(res.amount_paise)} to wallet`, "success");
         closeSheet();
         await loadMe();
         setActiveTab("wallet");
@@ -1087,32 +1174,31 @@
     const b = state.bootstrap || {};
     const vid = safeUrl(b.setup_video_url || b.how_to_video);
     openSheet({
-      titleHtml: `${uiCe("rocket", "🚀", "tg-ce-lg")}<span>Setup Guide</span>`,
+      titleHtml: `${uiCe("rocket", "🚀", "tg-ce-md")}<span>Setup Guide</span>`,
       bodyHtml: `
         <p class="muted" style="margin-top:0;">${esc(b.setup_video_caption || b.how_to_text || "Follow the quick setup guide to activate your key.")}</p>
         ${vid && /\.(mp4|webm|mov)(\?|$)/i.test(vid) ? `<video class="sheet-media" src="${esc(vid)}" controls playsinline></video>` : ""}
-        ${vid ? `<button class="btn btn-cta btn-block" data-open-url="${esc(vid)}" type="button">Watch Full Setup Video ↗</button>` : `<div class="empty-state"><p>Setup video link hasn't been configured yet.</p></div>`}`,
+        ${vid ? `<button class="btn btn-primary btn-block" data-open-url="${esc(vid)}" type="button">Watch Setup Video</button>` : `<div class="empty-state"><p>Setup video is not configured yet.</p></div>`}`,
     });
   }
 
   function openStockSheet() {
     const s = state.stock;
-    if (!s || !s.items) return toast("Stock data is loading…");
+    if (!s || !s.items) return toast("Stock is loading…");
     openSheet({
-      titleHtml: `${uiCe("stock", "📦", "tg-ce-lg")}<span>Live Stock (${s.total_keys} keys)</span>`,
-      bodyHtml: s.items.map((item) => {
+      titleHtml: `${uiCe("stock", "📦", "tg-ce-md")}<span>Live Stock (${s.total_keys})</span>`,
+      bodyHtml: s.items.length ? `<div class="group-card">${s.items.map((item) => {
         const prod = state.allProducts.find((p) => p.id === item.id) || state.products.find((p) => p.id === item.id);
         return `
-          <div class="card" style="margin-bottom:8px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-              <strong style="display:inline-flex;align-items:center;gap:6px;">${prod ? productCe(prod) : ""}${esc(item.name)}</strong>
-              <span class="badge ${item.total_stock > 0 ? "badge-in" : "badge-out"}">${item.total_stock} left</span>
+          <div class="list-row" style="cursor:default;">
+            <div class="row-icon icon-sm">${prod ? productCe(prod, "tg-ce-md") : ""}</div>
+            <div class="row-main">
+              <div class="row-title" style="font-size:15px;">${esc(item.name)}</div>
+              <div class="row-meta-inline">${item.plans.map((pl) => `<span>${esc(pl.duration)}: ${pl.stock}</span>`).join(" · ")}</div>
             </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              ${item.plans.map((pl) => `<span class="badge badge-soft">${esc(pl.duration)}: ${pl.stock}</span>`).join("")}
-            </div>
+            <span class="badge ${item.total_stock > 0 ? "badge-in" : "badge-out"}">${item.total_stock}</span>
           </div>`;
-      }).join("") || `<div class="empty-state"><p>No active panels yet.</p></div>`,
+      }).join("")}</div>` : `<div class="empty-state"><p>No active panels yet.</p></div>`,
     });
   }
 
@@ -1120,25 +1206,28 @@
     const b = state.bootstrap || {};
     const prodsWithApk = (state.allProducts.length ? state.allProducts : state.products).filter((p) => p.download_link);
     openSheet({
-      titleHtml: `${uiCe("disk", "📀", "tg-ce-lg")}<span>Downloads &amp; APKs</span>`,
+      titleHtml: `${uiCe("disk", "📀", "tg-ce-md")}<span>Downloads &amp; APKs</span>`,
       bodyHtml: `
-        ${b.global_channel_link ? `<button class="btn btn-primary btn-block" style="margin-bottom:12px;" data-open-url="${esc(safeUrl(b.global_channel_link))}" type="button">Open Main Download Channel ↗</button>` : ""}
-        ${prodsWithApk.map((p) => `
-          <div class="card" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-            <div style="display:flex;align-items:center;gap:9px;">
-              ${productCe(p, "tg-ce-lg")}
-              <div>
-                <div style="font-family:var(--font-ui);font-weight:700;">${esc(p.name)}</div>
-                <div class="muted">${esc(p.type_label)}</div>
-              </div>
+        ${b.global_channel_link ? `<button class="btn btn-primary btn-block" style="margin-bottom:12px;" data-open-url="${esc(safeUrl(b.global_channel_link))}" type="button">Open Download Channel</button>` : ""}
+        ${prodsWithApk.length ? `<div class="group-card">${prodsWithApk.map((p) => `
+          <button class="list-row" data-open-url="${esc(safeUrl(p.download_link))}" type="button">
+            <div class="row-icon icon-sm">${productCe(p, "tg-ce-md")}</div>
+            <div class="row-main">
+              <div class="row-title" style="font-size:15px;">${esc(p.name)}</div>
+              <div class="row-sub">${esc(p.type_label)}</div>
             </div>
-            <button class="btn btn-ghost btn-sm" data-open-url="${esc(safeUrl(p.download_link))}" type="button">APK ↗</button>
-          </div>`).join("") || `<p class="muted">Individual APK links appear inside each panel once added by admin.</p>`}`,
+            <span class="badge badge-soft">APK</span>
+          </button>`).join("")}</div>` : `<p class="muted">Individual APK links appear once added by admin.</p>`}`,
     });
   }
 
-  // Global delegated click handler
   document.addEventListener("click", async (e) => {
+    const spoiler = e.target.closest("[data-toggle-spoiler]");
+    if (spoiler) {
+      spoiler.classList.toggle("revealed");
+      return;
+    }
+
     const target = e.target.closest("button, article, div[data-select-plan], div[data-action]");
     if (!target) {
       if (e.target.id === "sheet-backdrop") closeSheet();
@@ -1153,7 +1242,7 @@
     }
     if (target.dataset.openProduct) return openProductSheet(target.dataset.openProduct);
     if (target.dataset.openUrl) return openExternal(target.dataset.openUrl);
-    if (target.dataset.copy) return copyText(target.dataset.copy, target.dataset.copyMsg || "Copied!", target);
+    if (target.dataset.copy) return copyText(target.dataset.copy, target.dataset.copyMsg || "Copied", target);
 
     if (target.dataset.catJump) {
       haptic("light");
@@ -1211,7 +1300,7 @@
     if (action === "open-support") {
       const sup = state.bootstrap && state.bootstrap.support_url;
       if (sup) return openExternal(sup);
-      return toast("Support handle: " + ((state.bootstrap && state.bootstrap.support_user) || "Not set"));
+      return toast("Support: " + ((state.bootstrap && state.bootstrap.support_user) || "Not set"));
     }
     if (action === "open-faq") {
       return openSheet({ title: "FAQ", bodyHtml: `<div class="rich-desc" style="margin-top:0;">${esc((state.bootstrap && state.bootstrap.faq_text) || "No FAQ set yet.")}</div>` });
@@ -1325,9 +1414,7 @@
       return;
     }
     const prodMatch = sp.match(/^prod_(\d{1,12})$/i);
-    if (prodMatch) {
-      openProductSheet(Number(prodMatch[1]));
-    }
+    if (prodMatch) openProductSheet(Number(prodMatch[1]));
   }
 
   async function boot() {

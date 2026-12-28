@@ -18,14 +18,16 @@ import logging
 import mimetypes
 import os
 import re
+import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qsl, parse_qs, quote, unquote
-from urllib.request import Request, urlopen
 
+import requests
 from pymongo import ASCENDING, DESCENDING, ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
@@ -34,21 +36,36 @@ import razorpay_checkout
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "static"))
+EMOJI_DISK_CACHE_DIR = os.path.join(tempfile.gettempdir(), "hack_store_emoji_cache")
 MAX_JSON_BODY_BYTES = 64 * 1024
 INIT_DATA_MAX_AGE_SECONDS = 86400  # 24 hours
 DEFAULT_MIN_TOPUP_PAISE = 1000     # Rs. 10
 DEFAULT_MAX_TOPUP_PAISE = 5000000  # Rs. 50,000
-MAX_CUSTOM_EMOJI_BYTES = 512 * 1024
-MAX_CUSTOM_EMOJI_CACHE = 250
-NEGATIVE_EMOJI_CACHE_TTL = 300.0
+MAX_CUSTOM_EMOJI_BYTES = 768 * 1024
+MAX_CUSTOM_EMOJI_CACHE = 300
+NEGATIVE_EMOJI_CACHE_TTL = 180.0
 EMOJI_ALLOWLIST_TTL = 30.0
 _EMOJI_ID_RE = re.compile(r"^\d{5,24}$")
-_TG_EMOJI_ID_FIND_RE = re.compile(r'<tg-emoji[^>]*\bemoji-id=["\'](\d{5,24})["\'][^>]*>(.*?)</tg-emoji>', re.I | re.S)
+_TG_EMOJI_ID_FIND_RE = re.compile(
+    r'<tg-emoji\b[^>]*\bemoji-id\s*=\s*["\']?(\d{5,24})["\']?[^>]*>(.*?)</tg-emoji>',
+    re.I | re.S,
+)
+_DIVIDER_LINE_EMOJI_ID = "5370897861103854382"
+_REPEATED_RULE_RE = re.compile(r"(?:[〰️━─═\-_]{4,}|(?:\u200b\s*){3,})")
+_ANCHOR_RE = re.compile(
+    r'<a\b[^>]*\bhref\s*=\s*["\'](https?://[^"\'\s<>]+)["\'][^>]*>(.*?)</a>',
+    re.I | re.S,
+)
+_SPOILER_RE = re.compile(r"<tg-spoiler\b[^>]*>(.*?)</tg-spoiler>", re.I | re.S)
+_BLOCKQUOTE_OPEN_RE = re.compile(r"<blockquote\b[^>]*>", re.I)
 
 _EMOJI_CACHE_LOCK = threading.Lock()
 _EMOJI_CACHE: Dict[str, Tuple[str, bytes, str]] = {}  # id -> (format, bytes, content_type)
+_EMOJI_THUMB_CACHE: Dict[str, Tuple[str, bytes, str]] = {}  # id -> webp thumb fallback
 _EMOJI_NEG_CACHE: Dict[str, float] = {}             # id -> monotonic expiry
 _EMOJI_ALLOWLIST_CACHE: Tuple[float, Set[str]] = (0.0, set())
+_TG_SESSION = requests.Session()
+_TG_SESSION.headers.update({"User-Agent": "HackStoreMiniApp/1.0"})
 
 
 def clear_emoji_caches():
@@ -56,6 +73,7 @@ def clear_emoji_caches():
     global _EMOJI_ALLOWLIST_CACHE
     with _EMOJI_CACHE_LOCK:
         _EMOJI_CACHE.clear()
+        _EMOJI_THUMB_CACHE.clear()
         _EMOJI_NEG_CACHE.clear()
         _EMOJI_ALLOWLIST_CACHE = (0.0, set())
 
@@ -69,7 +87,7 @@ CATEGORY_LABELS = {
 
 _TG_EMOJI_RE = re.compile(r"<tg-emoji[^>]*>(.*?)</tg-emoji>", re.I | re.S)
 _BR_RE = re.compile(r"<br\s*/?>", re.I)
-_ALLOWED_TAG_RE = re.compile(r"</?(b|strong|i|em|u|code|blockquote)\b[^>]*>", re.I)
+_ALLOWED_TAG_RE = re.compile(r"</?(b|strong|i|em|u|s|del|code|pre|blockquote)\b[^>]*>", re.I)
 _ANY_TAG_RE = re.compile(r"<[^>]+>")
 
 
@@ -97,56 +115,118 @@ def _is_http_url(value: Any) -> bool:
 
 def _clean_html_to_text(raw: Any) -> str:
     text = str(raw or "")
+    text = _TG_EMOJI_ID_FIND_RE.sub(
+        lambda m: "" if m.group(1) == _DIVIDER_LINE_EMOJI_ID else m.group(2),
+        text,
+    )
     text = _TG_EMOJI_RE.sub(lambda m: m.group(1), text)
     text = _BR_RE.sub("\n", text)
     text = _ANY_TAG_RE.sub("", text)
     text = html.unescape(text)
+    text = text.replace("\u200b", "")
+    text = _REPEATED_RULE_RE.sub("\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
 
-def sanitize_description_html(raw: Any) -> str:
-    """Escape everything except a tiny safe formatting allow-list.
+def _make_short_preview(raw: Any, prod_name: str = "") -> str:
+    """Create a clean 1-2 line card preview without divider lines or redundant titles."""
+    plain = _clean_html_to_text(raw)
+    name_low = (prod_name or "").strip().lower()
+    lines = []
+    for ln in plain.splitlines():
+        clean = re.sub(r"\s+", " ", ln).strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        # Skip pure decorative divider/symbol lines or exact repeated title brackets
+        if len(re.sub(r"[\W_]+", "", clean)) < 3:
+            continue
+        if name_low and low.startswith(name_low) and "[" in clean and "]" in clean:
+            continue
+        lines.append(clean)
+        if len(" · ".join(lines)) >= 110:
+            break
+    joined = " · ".join(lines) if lines else plain.replace("\n", " ")
+    return joined[:150].strip()
 
-    Preserves Telegram custom emoji tags as safe ``<span class="tg-ce">``
-    placeholders so the Mini App renders the exact same premium emojis.
+
+def sanitize_description_html(raw: Any) -> str:
+    """Convert Telegram HTML description into crisp, safe Mini App HTML.
+
+    Preserves Telegram custom emojis (``<span class="tg-ce">``), collapses
+    repeated divider emojis into clean CSS rules, styles ``<blockquote>`` and
+    ``<tg-spoiler>`` natively, and keeps safe links/formatting while escaping
+    everything else.
     """
-    text = str(raw or "")
+    text = str(raw or "").replace("\r\n", "\n").replace("\r", "\n").replace("\u200b", "")
+    # Collapse 4+ consecutive Telegram divider emojis into a single clean rule marker
+    text = re.sub(
+        rf'(?:<tg-emoji\b[^>]*emoji-id=["\']?{_DIVIDER_LINE_EMOJI_ID}["\']?[^>]*>.*?</tg-emoji>\s*){{3,}}',
+        "\n\x00RULE\x00\n",
+        text,
+        flags=re.I | re.S,
+    )
+    text = _REPEATED_RULE_RE.sub("\n\x00RULE\x00\n", text)
+
     tokens: List[Tuple[str, str]] = []
+
+    def _stash_raw(safe_html: str) -> str:
+        idx = len(tokens)
+        marker = f"\x00TK{idx}\x00"
+        tokens.append((marker, safe_html))
+        return marker
 
     def _stash_tg_emoji(match: re.Match) -> str:
         eid = match.group(1)
+        if eid == _DIVIDER_LINE_EMOJI_ID:
+            return ""
         fallback_raw = _ANY_TAG_RE.sub("", html.unescape(match.group(2) or "")).strip()[:8] or "✨"
         safe_fb = html.escape(fallback_raw, quote=True)
-        idx = len(tokens)
-        marker = f"\x00CE{idx}\x00"
-        safe_span = (
-            f'<span class="tg-ce" data-emoji-id="{eid}" '
-            f'data-fallback="{safe_fb}">{safe_fb}</span>'
+        return _stash_raw(
+            f'<span class="tg-ce" data-emoji-id="{eid}" data-fallback="{safe_fb}">{safe_fb}</span>'
         )
-        tokens.append((marker, safe_span))
-        return marker
 
-    def _stash(match: re.Match) -> str:
+    def _stash_anchor(match: re.Match) -> str:
+        url = html.escape(match.group(1).strip(), quote=True)
+        inner = _ANY_TAG_RE.sub("", html.unescape(match.group(2) or "")).strip()
+        label = html.escape(inner or match.group(1).strip(), quote=True)
+        return _stash_raw(f'<a class="desc-link" href="{url}" target="_blank" rel="noopener noreferrer">{label}</a>')
+
+    def _stash_spoiler(match: re.Match) -> str:
+        inner = html.escape(_ANY_TAG_RE.sub("", html.unescape(match.group(1) or "")), quote=True)
+        return _stash_raw(f'<span class="desc-spoiler" data-toggle-spoiler="1">{inner}</span>')
+
+    def _stash_tag(match: re.Match) -> str:
         full = match.group(0)
         tag = match.group(1).lower()
         is_close = full.lstrip().startswith("</")
-        idx = len(tokens)
-        marker = f"\x00TAG{idx}\x00"
-        safe = f"</{tag}>" if is_close else f"<{tag}>"
-        tokens.append((marker, safe))
-        return marker
+        if tag == "blockquote":
+            return _stash_raw("</blockquote>" if is_close else '<blockquote class="desc-quote">')
+        return _stash_raw(f"</{tag}>" if is_close else f"<{tag}>")
 
     text = _TG_EMOJI_ID_FIND_RE.sub(_stash_tg_emoji, text)
     text = _TG_EMOJI_RE.sub(lambda m: m.group(1), text)
+    text = _ANCHOR_RE.sub(_stash_anchor, text)
+    text = _SPOILER_RE.sub(_stash_spoiler, text)
     text = _BR_RE.sub("\n", text)
-    text = _ALLOWED_TAG_RE.sub(_stash, text)
+    text = _ALLOWED_TAG_RE.sub(_stash_tag, text)
     text = _ANY_TAG_RE.sub("", text)
     text = html.unescape(text)
     escaped = html.escape(text, quote=True)
     for marker, safe_tag in tokens:
         escaped = escaped.replace(html.escape(marker, quote=True), safe_tag).replace(marker, safe_tag)
-    return escaped.replace("\n", "<br>")
+
+    # Restore clean rule markers and remove ugly stacked blank lines around blocks
+    escaped = escaped.replace("\x00RULE\x00", '<hr class="desc-rule">')
+    escaped = re.sub(r"\n{3,}", "\n\n", escaped)
+    out = escaped.replace("\n", "<br>")
+    out = re.sub(r"(?:<br>\s*)+(<blockquote\b|<hr\b)", r"\1", out)
+    out = re.sub(r"(</blockquote>|<hr class=\"desc-rule\">)(?:\s*<br>)+", r"\1", out)
+    out = re.sub(r"^(?:<br>|\s|<hr class=\"desc-rule\">)+", "", out)
+    out = re.sub(r"(?:<br>|\s|<hr class=\"desc-rule\">)+$", "", out)
+    out = re.sub(r'(?:<hr class="desc-rule">\s*){2,}', '<hr class="desc-rule">', out)
+    return out
 
 
 def _collect_allowed_emoji_ids(
@@ -194,30 +274,114 @@ def _collect_allowed_emoji_ids(
     return ids
 
 
-def _fetch_tg_json(url: str, timeout: float = 6.0) -> Optional[Dict[str, Any]]:
-    req = Request(url, headers={"User-Agent": "HackStoreMiniApp/1.0"})
-    with urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read(256 * 1024).decode("utf-8"))
-        return data if isinstance(data, dict) else None
+def _fetch_tg_json(url: str, timeout: float = 8.0) -> Optional[Dict[str, Any]]:
+    resp = _TG_SESSION.get(url, timeout=timeout)
+    if resp.status_code != 200:
+        return None
+    data = resp.json()
+    return data if isinstance(data, dict) else None
 
 
-def _fetch_tg_bytes(url: str, max_bytes: int = MAX_CUSTOM_EMOJI_BYTES, timeout: float = 8.0) -> Optional[bytes]:
-    req = Request(url, headers={"User-Agent": "HackStoreMiniApp/1.0"})
-    with urlopen(req, timeout=timeout) as resp:
-        raw = resp.read(max_bytes + 1)
-        if not raw or len(raw) > max_bytes:
-            return None
-        return raw
+def _fetch_tg_bytes(url: str, max_bytes: int = MAX_CUSTOM_EMOJI_BYTES, timeout: float = 10.0) -> Optional[bytes]:
+    resp = _TG_SESSION.get(url, timeout=timeout)
+    if resp.status_code != 200:
+        return None
+    raw = resp.content
+    if not raw or len(raw) > max_bytes:
+        return None
+    return raw
 
 
-def _store_emoji_cache(emoji_id: str, fmt: str, data: bytes, content_type: str):
+def _disk_cache_paths(emoji_id: str) -> List[str]:
+    if not _EMOJI_ID_RE.match(emoji_id):
+        return []
+    return [
+        os.path.join(EMOJI_DISK_CACHE_DIR, f"{emoji_id}.{ext}")
+        for ext in ("tgs.json", "webm", "webp", "png")
+    ]
+
+
+def _load_disk_emoji(emoji_id: str) -> Optional[Tuple[str, bytes, str]]:
+    for path in _disk_cache_paths(emoji_id):
+        if os.path.isfile(path):
+            try:
+                with open(path, "rb") as fh:
+                    raw = fh.read()
+                if not raw:
+                    continue
+                if path.endswith(".tgs.json"):
+                    return "tgs", raw, "application/json; charset=utf-8"
+                if path.endswith(".webm"):
+                    return "webm", raw, "video/webm"
+                if path.endswith(".png"):
+                    return "png", raw, "image/png"
+                return "webp", raw, "image/webp"
+            except Exception:
+                continue
+    return None
+
+
+def _store_emoji_cache(emoji_id: str, fmt: str, data: bytes, content_type: str, *, persist: bool = True):
     with _EMOJI_CACHE_LOCK:
         if len(_EMOJI_CACHE) >= MAX_CUSTOM_EMOJI_CACHE and emoji_id not in _EMOJI_CACHE:
-            # Drop oldest inserted entry
             oldest = next(iter(_EMOJI_CACHE))
             _EMOJI_CACHE.pop(oldest, None)
         _EMOJI_CACHE[emoji_id] = (fmt, data, content_type)
         _EMOJI_NEG_CACHE.pop(emoji_id, None)
+    if persist and _EMOJI_ID_RE.match(emoji_id):
+        try:
+            os.makedirs(EMOJI_DISK_CACHE_DIR, exist_ok=True)
+            ext = {"tgs": "tgs.json", "webm": "webm", "png": "png"}.get(fmt, "webp")
+            target = os.path.join(EMOJI_DISK_CACHE_DIR, f"{emoji_id}.{ext}")
+            tmp = target + ".tmp"
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, target)
+        except Exception:
+            pass
+
+
+def _download_sticker_asset(sticker: Dict[str, Any], bot_token: str) -> Optional[Tuple[str, bytes, str]]:
+    """Download one Telegram Sticker object into (fmt, bytes, content_type)."""
+    base_api = f"https://api.telegram.org/bot{bot_token}"
+    file_id = sticker.get("file_id")
+    if not file_id:
+        return None
+    is_video = bool(sticker.get("is_video"))
+    is_animated = bool(sticker.get("is_animated"))
+
+    file_res = _fetch_tg_json(f"{base_api}/getFile?file_id={quote(str(file_id))}")
+    file_path = ((file_res or {}).get("result") or {}).get("file_path") if (file_res or {}).get("ok") else None
+    if not file_path:
+        return None
+
+    raw = _fetch_tg_bytes(f"https://api.telegram.org/file/bot{bot_token}/{quote(str(file_path))}")
+    if not raw:
+        return None
+
+    low_path = str(file_path).lower()
+    if is_video or low_path.endswith(".webm"):
+        return "webm", raw, "video/webm"
+    if is_animated or low_path.endswith(".tgs"):
+        try:
+            payload = gzip.decompress(raw)
+            if len(payload) > MAX_CUSTOM_EMOJI_BYTES * 2:
+                raise ValueError("Decompressed Lottie too large")
+            return "tgs", payload, "application/json; charset=utf-8"
+        except Exception:
+            thumb_id = ((sticker.get("thumbnail") or sticker.get("thumb") or {}).get("file_id"))
+            if not thumb_id:
+                return None
+            t_res = _fetch_tg_json(f"{base_api}/getFile?file_id={quote(str(thumb_id))}")
+            t_path = ((t_res or {}).get("result") or {}).get("file_path") if (t_res or {}).get("ok") else None
+            if not t_path:
+                return None
+            t_bytes = _fetch_tg_bytes(f"https://api.telegram.org/file/bot{bot_token}/{quote(str(t_path))}")
+            return ("webp", t_bytes, "image/webp") if t_bytes else None
+
+    fmt = "png" if low_path.endswith(".png") else "webp"
+    ct = "image/png" if fmt == "png" else "image/webp"
+    return fmt, raw, ct
 
 
 def _fetch_custom_emoji_asset(
@@ -238,12 +402,18 @@ def _fetch_custom_emoji_asset(
         if neg_exp and neg_exp > now:
             return None
 
+    if sticker_fetcher is None:
+        disk_hit = _load_disk_emoji(emoji_id)
+        if disk_hit:
+            _store_emoji_cache(emoji_id, disk_hit[0], disk_hit[1], disk_hit[2], persist=False)
+            return disk_hit
+
     try:
         if sticker_fetcher is not None:
             result = sticker_fetcher([emoji_id]).get(emoji_id)
             if result:
                 fmt, raw, ct = result
-                _store_emoji_cache(emoji_id, fmt, raw, ct)
+                _store_emoji_cache(emoji_id, fmt, raw, ct, persist=False)
                 return fmt, raw, ct
             with _EMOJI_CACHE_LOCK:
                 _EMOJI_NEG_CACHE[emoji_id] = now + NEGATIVE_EMOJI_CACHE_TTL
@@ -255,50 +425,11 @@ def _fetch_custom_emoji_asset(
         stickers = (res or {}).get("result") if (res or {}).get("ok") else None
         if not isinstance(stickers, list) or not stickers:
             raise ValueError("Sticker not found")
-        sticker = stickers[0]
-        file_id = sticker.get("file_id")
-        if not file_id:
-            raise ValueError("Missing file_id")
-        is_video = bool(sticker.get("is_video"))
-        is_animated = bool(sticker.get("is_animated"))
-
-        file_res = _fetch_tg_json(f"{base_api}/getFile?file_id={quote(str(file_id))}")
-        file_path = ((file_res or {}).get("result") or {}).get("file_path") if (file_res or {}).get("ok") else None
-        if not file_path:
-            raise ValueError("Missing file_path")
-
-        raw = _fetch_tg_bytes(f"https://api.telegram.org/file/bot{bot_token}/{quote(str(file_path))}")
-        if not raw:
-            raise ValueError("Empty sticker file")
-
-        if is_video or str(file_path).lower().endswith(".webm"):
-            fmt, content_type, payload = "webm", "video/webm", raw
-        elif is_animated or str(file_path).lower().endswith(".tgs"):
-            try:
-                payload = gzip.decompress(raw)
-                if len(payload) > MAX_CUSTOM_EMOJI_BYTES * 2:
-                    raise ValueError("Decompressed Lottie too large")
-                fmt, content_type = "tgs", "application/json; charset=utf-8"
-            except Exception:
-                # Fall back to static thumbnail if present
-                thumb_id = ((sticker.get("thumbnail") or sticker.get("thumb") or {}).get("file_id"))
-                if not thumb_id:
-                    raise
-                t_res = _fetch_tg_json(f"{base_api}/getFile?file_id={quote(str(thumb_id))}")
-                t_path = ((t_res or {}).get("result") or {}).get("file_path") if (t_res or {}).get("ok") else None
-                if not t_path:
-                    raise
-                t_bytes = _fetch_tg_bytes(f"https://api.telegram.org/file/bot{bot_token}/{quote(str(t_path))}")
-                if not t_bytes:
-                    raise
-                fmt, content_type, payload = "webp", "image/webp", t_bytes
-        else:
-            fmt = "png" if str(file_path).lower().endswith(".png") else "webp"
-            content_type = "image/png" if fmt == "png" else "image/webp"
-            payload = raw
-
-        _store_emoji_cache(emoji_id, fmt, payload, content_type)
-        return fmt, payload, content_type
+        asset = _download_sticker_asset(stickers[0], bot_token)
+        if not asset:
+            raise ValueError("Download failed")
+        _store_emoji_cache(emoji_id, asset[0], asset[1], asset[2])
+        return asset
     except Exception as exc:
         logger.debug("Custom emoji fetch skipped (%s).", type(exc).__name__)
         with _EMOJI_CACHE_LOCK:
@@ -307,18 +438,26 @@ def _fetch_custom_emoji_asset(
 
 
 def _warm_custom_emoji_batch(emoji_ids: List[str], bot_token: str) -> Dict[str, str]:
-    """Batch-resolve Telegram custom emoji stickers in ONE API call."""
-    clean = list(dict.fromkeys(e for e in emoji_ids if _EMOJI_ID_RE.match(e)))[:40]
+    """Batch-resolve Telegram custom emoji stickers in parallel (1 lookup + 8 workers)."""
+    clean = list(dict.fromkeys(e for e in emoji_ids if _EMOJI_ID_RE.match(e)))[:48]
     formats: Dict[str, str] = {}
     missing: List[str] = []
     now = time.monotonic()
-    with _EMOJI_CACHE_LOCK:
-        for eid in clean:
+
+    for eid in clean:
+        with _EMOJI_CACHE_LOCK:
             hit = _EMOJI_CACHE.get(eid)
-            if hit:
-                formats[eid] = hit[0]
-            elif (_EMOJI_NEG_CACHE.get(eid) or 0) <= now:
-                missing.append(eid)
+            neg_exp = _EMOJI_NEG_CACHE.get(eid) or 0
+        if hit:
+            formats[eid] = hit[0]
+            continue
+        disk_hit = _load_disk_emoji(eid)
+        if disk_hit:
+            _store_emoji_cache(eid, disk_hit[0], disk_hit[1], disk_hit[2], persist=False)
+            formats[eid] = disk_hit[0]
+            continue
+        if neg_exp <= now:
+            missing.append(eid)
 
     if not missing or not bot_token:
         return formats
@@ -330,38 +469,25 @@ def _warm_custom_emoji_batch(emoji_ids: List[str], bot_token: str) -> Dict[str, 
         stickers = (res or {}).get("result") if (res or {}).get("ok") else None
         if not isinstance(stickers, list):
             return formats
-        found: Set[str] = set()
-        for sticker in stickers:
-            eid = str(sticker.get("custom_emoji_id") or "")
+
+        def _worker(st: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+            eid = str(st.get("custom_emoji_id") or "")
             if not _EMOJI_ID_RE.match(eid):
-                continue
-            found.add(eid)
-            file_id = sticker.get("file_id")
-            if not file_id:
-                continue
-            try:
-                file_res = _fetch_tg_json(f"{base_api}/getFile?file_id={quote(str(file_id))}")
-                file_path = ((file_res or {}).get("result") or {}).get("file_path") if (file_res or {}).get("ok") else None
-                if not file_path:
-                    continue
-                raw = _fetch_tg_bytes(f"https://api.telegram.org/file/bot{bot_token}/{quote(str(file_path))}")
-                if not raw:
-                    continue
-                if sticker.get("is_video") or str(file_path).lower().endswith(".webm"):
-                    fmt, ct, payload = "webm", "video/webm", raw
-                elif sticker.get("is_animated") or str(file_path).lower().endswith(".tgs"):
-                    payload = gzip.decompress(raw)
-                    if len(payload) > MAX_CUSTOM_EMOJI_BYTES * 2:
-                        continue
-                    fmt, ct = "tgs", "application/json; charset=utf-8"
-                else:
-                    fmt = "png" if str(file_path).lower().endswith(".png") else "webp"
-                    ct = "image/png" if fmt == "png" else "image/webp"
-                    payload = raw
-                _store_emoji_cache(eid, fmt, payload, ct)
-                formats[eid] = fmt
-            except Exception:
-                continue
+                return eid, None
+            asset = _download_sticker_asset(st, bot_token)
+            if not asset:
+                return eid, None
+            _store_emoji_cache(eid, asset[0], asset[1], asset[2])
+            return eid, asset[0]
+
+        found: Set[str] = set()
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for eid, fmt in pool.map(_worker, stickers):
+                if eid:
+                    found.add(eid)
+                if eid and fmt:
+                    formats[eid] = fmt
+
         with _EMOJI_CACHE_LOCK:
             for eid in missing:
                 if eid not in found:
@@ -633,7 +759,7 @@ def _serialize_products_sync(mongo_db, category: str = "all", query: str = "") -
             "type": p_type,
             "type_label": CATEGORY_LABELS.get(p_type, "All Devices"),
             "description_html": sanitize_description_html(desc_raw),
-            "description_text": desc_text,
+            "description_text": _make_short_preview(desc_raw, name),
             "media_url": media_val.strip() if _is_http_url(media_val) else "",
             "media_type": str(p.get("media_type") or "") if _is_http_url(media_val) else "",
             "has_telegram_media": bool(media_val and not _is_http_url(media_val)),
