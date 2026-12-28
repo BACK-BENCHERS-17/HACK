@@ -852,12 +852,16 @@ def _stream_tg_media_response(handler, file_id: str, bot_token: str, media_type:
                     _TG_FILE_PATH_CACHE.pop(str(file_id or "").strip(), None)
                 _json_response(handler, 404, {"ok": False, "error": "Media not found."})
                 return True
-            ct = resp.headers.get("Content-Type") or fallback_ct
-            if ct == "application/octet-stream":
+            ct = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if not ct or ct in ("application/octet-stream", "binary/octet-stream", "application/binary"):
                 ct = fallback_ct
+            elif media_type in ("video", "animation") and ct == "video/quicktime":
+                # Keep container hint compatible with Android/iOS inline <video>
+                ct = "video/mp4"
             handler.send_response(resp.status_code)
             handler.send_header("Content-Type", ct)
             handler.send_header("Accept-Ranges", "bytes")
+            handler.send_header("Access-Control-Allow-Origin", "*")
             cl = resp.headers.get("Content-Length")
             if cl:
                 handler.send_header("Content-Length", cl)
@@ -1010,16 +1014,29 @@ def _next_seq_sync(mongo_db, name: str) -> int:
 
 def _calc_expiry_iso(duration: str) -> Tuple[str, str]:
     now = datetime.now()
-    days = 30
-    digits = "".join(filter(str.isdigit, str(duration or "")))
+    raw = str(duration or "").strip().lower()
+    if any(w in raw for w in ("lifetime", "permanent", "perm", "unlimited")):
+        return now.isoformat(), (now + timedelta(days=3650)).isoformat()
+    digits = "".join(filter(str.isdigit, raw))
+    amount = 1
     if digits:
         try:
-            parsed = int(digits)
-            if 1 <= parsed <= 3650:
-                days = parsed
+            amount = max(1, min(3650, int(digits)))
         except ValueError:
-            pass
-    return now.isoformat(), (now + timedelta(days=days)).isoformat()
+            amount = 1
+    if any(w in raw for w in ("hour", "hr")):
+        delta = timedelta(hours=amount)
+    elif "month" in raw or raw.endswith("mo"):
+        delta = timedelta(days=min(3650, amount * 30))
+    elif any(w in raw for w in ("week", "wk")):
+        delta = timedelta(days=min(3650, amount * 7))
+    elif any(w in raw for w in ("year", "yr")):
+        delta = timedelta(days=min(3650, amount * 365))
+    elif "min" in raw:
+        delta = timedelta(minutes=amount)
+    else:
+        delta = timedelta(days=amount if digits else 30)
+    return now.isoformat(), (now + delta).isoformat()
 
 
 def _claim_and_deliver_key_sync(

@@ -88,15 +88,64 @@
     const clean = safeUrl(url);
     if (!clean) return "";
     if (isVideoType(clean, mtype)) {
-      const attrs = [];
+      // #t=0.001 forces iOS WKWebView & Android WebView to paint the first frame instead of a black box
+      const playSrc = clean.includes("#") ? clean : `${clean}#t=0.001`;
+      const attrs = ['playsinline', 'webkit-playsinline', 'preload="auto"'];
       if (opts.controls) attrs.push("controls");
-      if (opts.muted !== false) attrs.push("muted");
+      if (opts.muted !== false) attrs.push("muted", "defaultMuted");
       if (opts.loop !== false) attrs.push("loop");
       if (opts.autoplay !== false) attrs.push("autoplay");
-      attrs.push("playsinline", 'preload="metadata"');
-      return `<video class="${cls}" src="${esc(clean)}" ${attrs.join(" ")}></video>`;
+      if (opts.fallbackEmojiId || opts.fallbackEmoji) {
+        attrs.push(`data-vid-fb-id="${esc(opts.fallbackEmojiId || "")}"`);
+        attrs.push(`data-vid-fb="${esc(opts.fallbackEmoji || "🎮")}"`);
+      }
+      return `<video class="${cls}" src="${esc(playSrc)}" ${attrs.join(" ")}></video>`;
     }
     return `<img class="${cls}" src="${esc(clean)}" alt="${esc(opts.alt || "Media")}" loading="${opts.eager ? "eager" : "lazy"}" />`;
+  }
+
+  // Mobile WebViews (iOS WKWebView / Android) ignore HTML autoplay unless triggered via JS after mount
+  function activateVideos(rootEl = document) {
+    const vids = rootEl.querySelectorAll("video");
+    vids.forEach((v) => {
+      if (v.dataset.vidBound) return;
+      v.dataset.vidBound = "1";
+      v.playsInline = true;
+      v.setAttribute("webkit-playsinline", "");
+      const wantsControls = v.hasAttribute("controls");
+      if (!wantsControls) {
+        v.muted = true;
+        v.defaultMuted = true;
+      }
+      v.addEventListener("error", () => {
+        // Never leave an ugly broken/black box on mobile — gracefully fall back to the panel's custom emoji
+        const fbId = v.dataset.vidFbId || "";
+        const fbChar = v.dataset.vidFb || "🎮";
+        if (!wantsControls && v.parentElement) {
+          const holder = document.createElement("div");
+          holder.className = "banner-center-emoji";
+          holder.innerHTML = ceHtml(fbId, fbChar, "tg-ce-banner");
+          v.replaceWith(holder);
+          hydrateCustomEmojis(holder);
+        }
+      }, { once: true });
+
+      if (v.hasAttribute("autoplay")) {
+        const tryPlay = () => {
+          const p = v.play();
+          if (p && typeof p.catch === "function") {
+            p.catch(() => {
+              // On iOS Low Power Mode autoplay is blocked — reveal native controls so user can tap Play
+              if (!v.hasAttribute("controls")) {
+                v.setAttribute("controls", "");
+              }
+            });
+          }
+        };
+        if (v.readyState >= 2) tryPlay();
+        else v.addEventListener("loadeddata", tryPlay, { once: true });
+      }
+    });
   }
 
   function fmtInr(paise) {
@@ -541,6 +590,7 @@
     syncBackButton();
     if (typeof onOpen === "function") onOpen();
     hydrateCustomEmojis($("sheet-panel"));
+    activateVideos($("sheet-panel"));
   }
 
   function closeSheet() {
@@ -615,7 +665,11 @@
     const badgeLbl = p.total_stock > 0 ? `${p.total_stock} left` : (p.has_api_auto ? "Auto Key" : "Out");
     const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "Soon";
     const mediaHtml = p.media_url && p.media_type !== "link"
-      ? renderMediaEl(p.media_url, p.media_type, "", { alt: p.name })
+      ? renderMediaEl(p.media_url, p.media_type, "", {
+          alt: p.name,
+          fallbackEmojiId: p.emoji_id,
+          fallbackEmoji: p.emoji_fallback || "🎮",
+        })
       : `<div class="spot-center-ce">${productCe(p, "tg-ce-banner")}</div>`;
     return `
       <div class="spotlight-card anim-item" style="--i:${i}" data-open-product="${p.id}" role="button" tabindex="0">
@@ -668,7 +722,11 @@
     const stockLbl = p.total_stock > 0 ? `${p.total_stock} in stock` : (p.has_api_auto ? "Auto Key" : "Out of stock");
     const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "Soon";
     const mediaHtml = p.media_url && p.media_type !== "link"
-      ? renderMediaEl(p.media_url, p.media_type, "", { alt: p.name })
+      ? renderMediaEl(p.media_url, p.media_type, "", {
+          alt: p.name,
+          fallbackEmojiId: p.emoji_id,
+          fallbackEmoji: p.emoji_fallback || "🎮",
+        })
       : `<div class="banner-center-emoji">${productCe(p, "tg-ce-banner")}</div>`;
 
     return `
@@ -995,6 +1053,7 @@
     else container.innerHTML = renderProfile();
 
     hydrateCustomEmojis(container);
+    activateVideos(container);
 
     const homeSearch = $("home-search");
     if (homeSearch) {
@@ -1034,6 +1093,7 @@
                   <p>Try another keyword or category.</p>
                 </div>`;
               hydrateCustomEmojis(box);
+              activateVideos(box);
             }
           }
         }, 200);

@@ -3424,14 +3424,23 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
             if user_data.get("balance", 0) < price:
                 await query.answer("Insufficient balance!", show_alert=True)
                 return
-            
+
             await query.answer("Processing payment…", show_alert=False)
-            
-            # Deduct balance
-            await db.update_balance(user_id, -int(price))
-            
-            # Process automated key delivery
-            success, msg, delivery_data = await _fulfill_plan_key(user_id, plan_id, amount_paise=int(price))
+
+            # Atomic balance deduction prevents double-tap duplicate key generation
+            charge_paise = int(round(price))
+            debited_user = await asyncio.to_thread(
+                db.db.users.find_one_and_update,
+                {"_id": user_id, "balance": {"$gte": charge_paise}},
+                {"$inc": {"balance": -charge_paise}},
+                return_document=ReturnDocument.AFTER,
+            )
+            if not debited_user:
+                await query.answer("Insufficient balance or payment already processing!", show_alert=True)
+                return
+
+            # Process automated key delivery (local stock first -> AnixMods API if linked)
+            success, msg, delivery_data = await _fulfill_plan_key(user_id, plan_id, amount_paise=charge_paise)
             
             if success:
                 # Update total spent

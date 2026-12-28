@@ -1250,3 +1250,59 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 @media (prefers-reduced-motion: reduce) {
   .tab-enter, .anim-item, .sheet-panel, .sheet-backdrop, .btn-primary::after { animation: none !important; }
 }
+
+/* Responsive Desktop / PC Telegram Layout */
+@media (min-width: 720px) {
+  .app-shell {
+    max-width: 900px;
+    padding-bottom: calc(var(--nav-h) + 28px);
+  }
+  .topbar {
+    border-radius: 0 0 16px 16px;
+    border-left: 1px solid var(--sep);
+    border-right: 1px solid var(--sep);
+    padding: 12px 24px;
+  }
+  .view-container {
+    padding: 18px 24px 32px;
+  }
+  .product-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .spotlight-card {
+    flex: 0 0 38%;
+    max-width: 320px;
+  }
+  .product-banner {
+    height: 152px;
+  }
+  .sheet-media {
+    max-height: 290px;
+  }
+  .bottom-nav {
+    max-width: 560px;
+    bottom: 12px;
+    border-radius: 18px;
+    border: 1px solid var(--border);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+  }
+  .sheet-backdrop {
+    align-items: center;
+    padding: 24px;
+  }
+  .sheet-panel {
+    max-width: 540px;
+    max-height: 86vh;
+    border-radius: 20px;
+    border: 1px solid var(--border);
+    padding-bottom: 0;
+  }
+  .sheet-handle {
+    display: none;
+  }
+  .stats-row {
+    grid-template-columns: repeat(4, 1fr);
+  }
+}

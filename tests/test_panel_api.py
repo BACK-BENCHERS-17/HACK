@@ -121,6 +121,31 @@ class AutoKeyFulfillmentTests(unittest.TestCase):
         self.assertTrue(ios_prod["plans"][0]["api_auto"])
         self.assertTrue(ios_prod["plans"][0]["available"])
 
+    def test_duration_expiry_parsing_handles_hours_months_and_lifetime(self):
+        from datetime import datetime
+        import importlib
+        import os
+
+        with patch.dict(os.environ, {"BOT_TOKEN": "1:t", "ADMIN_IDS": "1", "MONGO_URI": "mongodb://localhost"}):
+            db_mod = importlib.import_module("database")
+
+        for fn in (db_mod.DatabaseManager._calc_expiry_iso, mini_app_api._calc_expiry_iso):
+            start_h, exp_h = fn("12 Hours")
+            hrs = (datetime.fromisoformat(exp_h) - datetime.fromisoformat(start_h)).total_seconds() / 3600
+            self.assertAlmostEqual(hrs, 12.0, places=1)
+
+            start_m, exp_m = fn("1 Month")
+            days_m = (datetime.fromisoformat(exp_m) - datetime.fromisoformat(start_m)).days
+            self.assertEqual(days_m, 30)
+
+            start_w, exp_w = fn("2 Weeks")
+            days_w = (datetime.fromisoformat(exp_w) - datetime.fromisoformat(start_w)).days
+            self.assertEqual(days_w, 14)
+
+            start_l, exp_l = fn("Lifetime")
+            days_l = (datetime.fromisoformat(exp_l) - datetime.fromisoformat(start_l)).days
+            self.assertEqual(days_l, 3650)
+
 
 if __name__ == "__main__":
     unittest.main()

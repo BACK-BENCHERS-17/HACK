@@ -587,6 +587,34 @@ class DatabaseManager:
             {"$set": sets},
         )
 
+    @staticmethod
+    def _calc_expiry_iso(duration: str) -> Tuple[str, str]:
+        """Parse human duration strings ('12 Hours', '1 Week', '1 Month', 'Lifetime') accurately."""
+        now = datetime.now()
+        raw = str(duration or "").strip().lower()
+        if any(w in raw for w in ("lifetime", "permanent", "perm", "unlimited")):
+            return now.isoformat(), (now + timedelta(days=3650)).isoformat()
+        digits = "".join(filter(str.isdigit, raw))
+        amount = 1
+        if digits:
+            try:
+                amount = max(1, min(3650, int(digits)))
+            except ValueError:
+                amount = 1
+        if any(w in raw for w in ("hour", "hr")):
+            delta = timedelta(hours=amount)
+        elif "month" in raw or raw.endswith("mo"):
+            delta = timedelta(days=min(3650, amount * 30))
+        elif any(w in raw for w in ("week", "wk")):
+            delta = timedelta(days=min(3650, amount * 7))
+        elif any(w in raw for w in ("year", "yr")):
+            delta = timedelta(days=min(3650, amount * 365))
+        elif "min" in raw:
+            delta = timedelta(minutes=amount)
+        else:
+            delta = timedelta(days=amount if digits else 30)
+        return now.isoformat(), (now + delta).isoformat()
+
     async def record_api_key_purchase(
         self,
         user_id: int,
@@ -601,15 +629,7 @@ class DatabaseManager:
             product = self.db.products.find_one({"_id": plan.get("product_id")}) if plan else None
             product_name = product["name"] if product else "Unknown"
             duration = str(plan.get("duration") or "30 Days")
-            days = 30
-            try:
-                digits = "".join(filter(str.isdigit, duration))
-                if digits:
-                    days = max(1, min(3650, int(digits)))
-            except Exception:
-                pass
-            purchase_date = datetime.now().isoformat()
-            expiry_date = (datetime.now() + timedelta(days=days)).isoformat()
+            purchase_date, expiry_date = self._calc_expiry_iso(duration)
             next_k = self.db.counters.find_one_and_update(
                 {"_id": "keys"}, {"$inc": {"seq": 1}},
                 upsert=True, return_document=ReturnDocument.AFTER,
@@ -705,16 +725,17 @@ class DatabaseManager:
             product_name = product["name"] if product else "Unknown"
             key_doc = self.db.keys.find_one({"plan_id": int(plan_id), "is_sold": 0})
             if not key_doc: return False, "Out of stock.", {}
-            days = 30
-            try:
-                digits = "".join(filter(str.isdigit, plan["duration"]))
-                if digits: days = int(digits)
-            except Exception: pass
-            expiry_date = (datetime.now() + timedelta(days=days)).isoformat()
-            purchase_date = datetime.now().isoformat()
-            self.db.keys.update_one({"_id": key_doc["_id"]}, {"$set": {
-                "is_sold": 1, "sold_to": user_id, "purchase_date": purchase_date, "expiry_date": expiry_date,
-            }})
+            purchase_date, expiry_date = self._calc_expiry_iso(str(plan.get("duration") or "30 Days"))
+            claimed_key = self.db.keys.find_one_and_update(
+                {"_id": key_doc["_id"], "is_sold": 0},
+                {"$set": {
+                    "is_sold": 1, "sold_to": user_id, "purchase_date": purchase_date, "expiry_date": expiry_date,
+                }},
+                return_document=ReturnDocument.AFTER,
+            )
+            if not claimed_key:
+                return False, "Out of stock.", {}
+            key_doc = claimed_key
             # Get next purchase ID synchronously in this thread
             next_p_doc = self.db.counters.find_one_and_update(
                 {"_id": "purchases"}, {"$inc": {"seq": 1}},
