@@ -64,17 +64,20 @@ _EMOJI_CACHE: Dict[str, Tuple[str, bytes, str]] = {}  # id -> (format, bytes, co
 _EMOJI_THUMB_CACHE: Dict[str, Tuple[str, bytes, str]] = {}  # id -> webp thumb fallback
 _EMOJI_NEG_CACHE: Dict[str, float] = {}             # id -> monotonic expiry
 _EMOJI_ALLOWLIST_CACHE: Tuple[float, Set[str]] = (0.0, set())
+_TG_FILE_PATH_CACHE: Dict[str, Tuple[float, str, str]] = {}  # file_id -> (expires_at, file_path, content_type)
+_TG_FILE_PATH_TTL = 2700.0  # 45 minutes (Telegram file_path valid ~1h)
 _TG_SESSION = requests.Session()
 _TG_SESSION.headers.update({"User-Agent": "HackStoreMiniApp/1.0"})
 
 
 def clear_emoji_caches():
-    """Clear in-memory custom emoji and allowlist caches (used by tests/refresh)."""
+    """Clear in-memory custom emoji, file path, and allowlist caches."""
     global _EMOJI_ALLOWLIST_CACHE
     with _EMOJI_CACHE_LOCK:
         _EMOJI_CACHE.clear()
         _EMOJI_THUMB_CACHE.clear()
         _EMOJI_NEG_CACHE.clear()
+        _TG_FILE_PATH_CACHE.clear()
         _EMOJI_ALLOWLIST_CACHE = (0.0, set())
 
 CATEGORY_LABELS = {
@@ -183,8 +186,9 @@ def sanitize_description_html(raw: Any) -> str:
             return ""
         fallback_raw = _ANY_TAG_RE.sub("", html.unescape(match.group(2) or "")).strip()[:8] or "✨"
         safe_fb = html.escape(fallback_raw, quote=True)
+        # Render empty shimmer placeholder so normal Unicode emoji never flashes before the real Telegram sticker.
         return _stash_raw(
-            f'<span class="tg-ce" data-emoji-id="{eid}" data-fallback="{safe_fb}">{safe_fb}</span>'
+            f'<span class="tg-ce tg-ce-loading" data-emoji-id="{eid}" data-fallback="{safe_fb}" aria-hidden="true"></span>'
         )
 
     def _stash_anchor(match: re.Match) -> str:
@@ -769,6 +773,120 @@ def _notify_admins_ticket_sync(
             pass
 
 
+def _guess_tg_media_mime(file_path: str, media_type: str = "") -> str:
+    low = (file_path or "").lower()
+    if low.endswith(".mp4") or low.endswith(".m4v"):
+        return "video/mp4"
+    if low.endswith(".webm"):
+        return "video/webm"
+    if low.endswith(".mov"):
+        return "video/quicktime"
+    if low.endswith(".gif"):
+        return "image/gif"
+    if low.endswith(".png"):
+        return "image/png"
+    if low.endswith(".webp"):
+        return "image/webp"
+    if low.endswith(".jpg") or low.endswith(".jpeg"):
+        return "image/jpeg"
+    if media_type in ("video", "animation"):
+        return "video/mp4"
+    return "image/jpeg"
+
+
+def _resolve_tg_file_path(file_id: str, bot_token: str, media_type: str = "") -> Optional[Tuple[str, str]]:
+    """Resolve & cache a Telegram file_id -> (file_path, content_type) server-side."""
+    fid = str(file_id or "").strip()
+    if not fid or not bot_token or _is_http_url(fid) or len(fid) > 256:
+        return None
+    now = time.monotonic()
+    with _EMOJI_CACHE_LOCK:
+        hit = _TG_FILE_PATH_CACHE.get(fid)
+        if hit and hit[0] > now:
+            return hit[1], hit[2]
+    try:
+        res = _fetch_tg_json(f"https://api.telegram.org/bot{bot_token}/getFile?file_id={quote(fid)}", timeout=8.0)
+        file_path = ((res or {}).get("result") or {}).get("file_path") if (res or {}).get("ok") else None
+        if not file_path:
+            return None
+        ct = _guess_tg_media_mime(str(file_path), media_type=media_type)
+        with _EMOJI_CACHE_LOCK:
+            if len(_TG_FILE_PATH_CACHE) > 200:
+                _TG_FILE_PATH_CACHE.pop(next(iter(_TG_FILE_PATH_CACHE)), None)
+            _TG_FILE_PATH_CACHE[fid] = (now + _TG_FILE_PATH_TTL, str(file_path), ct)
+        return str(file_path), ct
+    except Exception as exc:
+        logger.debug("Telegram getFile failed (%s).", type(exc).__name__)
+        return None
+
+
+def _stream_tg_media_response(handler, file_id: str, bot_token: str, media_type: str = "") -> bool:
+    """Stream a Telegram file_id safely with HTTP 206 Range support (for iOS/Android <video>)."""
+    resolved = _resolve_tg_file_path(file_id, bot_token, media_type=media_type)
+    if not resolved:
+        _json_response(handler, 404, {"ok": False, "error": "Media unavailable."})
+        return True
+    file_path, fallback_ct = resolved
+    url = f"https://api.telegram.org/file/bot{bot_token}/{quote(file_path)}"
+    req_headers: Dict[str, str] = {}
+    range_hdr = handler.headers.get("Range")
+    if range_hdr and re.fullmatch(r"bytes=\d*-\d*", range_hdr.strip()):
+        req_headers["Range"] = range_hdr.strip()
+    try:
+        with _TG_SESSION.get(url, headers=req_headers, stream=True, timeout=(6.0, 20.0)) as resp:
+            if resp.status_code not in (200, 206):
+                # File path may have expired; clear cache once
+                with _EMOJI_CACHE_LOCK:
+                    _TG_FILE_PATH_CACHE.pop(str(file_id or "").strip(), None)
+                _json_response(handler, 404, {"ok": False, "error": "Media not found."})
+                return True
+            ct = resp.headers.get("Content-Type") or fallback_ct
+            if ct == "application/octet-stream":
+                ct = fallback_ct
+            handler.send_response(resp.status_code)
+            handler.send_header("Content-Type", ct)
+            handler.send_header("Accept-Ranges", "bytes")
+            cl = resp.headers.get("Content-Length")
+            if cl:
+                handler.send_header("Content-Length", cl)
+            cr = resp.headers.get("Content-Range")
+            if cr:
+                handler.send_header("Content-Range", cr)
+            handler.send_header("Cache-Control", "public, max-age=3600")
+            handler.send_header("X-Content-Type-Options", "nosniff")
+            handler.end_headers()
+            if handler.command != "HEAD":
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        try:
+                            handler.wfile.write(chunk)
+                        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                            break
+    except Exception as exc:
+        logger.debug("Telegram media stream skipped (%s).", type(exc).__name__)
+        try:
+            _json_response(handler, 502, {"ok": False, "error": "Could not load media."})
+        except Exception:
+            pass
+    return True
+
+
+def _media_client_url(raw_value: Any, raw_type: Any, proxy_path: str) -> Tuple[str, str]:
+    """Return (usable_url, normalized_type) for both HTTPS links and Telegram file_ids."""
+    val = str(raw_value or "").strip()
+    mtype = str(raw_type or "").strip().lower()
+    if not val or val.lower() == "none":
+        return "", ""
+    if _is_http_url(val):
+        if mtype == "link" or ("t.me/" in val.lower() and not re.search(r"\.(mp4|webm|mov|jpg|jpeg|png|webp|gif)(\?|$)", val.lower())):
+            return val, mtype or "link"
+        return val, mtype or ("video" if re.search(r"\.(mp4|webm|mov)(\?|$)", val.lower()) else "photo")
+    # Telegram file_id → serve safely via our own Range-capable proxy!
+    if mtype in ("photo", "video", "animation"):
+        return proxy_path, mtype
+    return proxy_path, "photo"
+
+
 def _serialize_products_sync(mongo_db, category: str = "all", query: str = "") -> List[Dict[str, Any]]:
     norm_cat = _normalize_category(category)
     find_q: Dict[str, Any] = {"is_active": 1}
@@ -832,6 +950,12 @@ def _serialize_products_sync(mongo_db, category: str = "all", query: str = "") -
         demo_val = p.get("demo_url")
         dl_val = p.get("download_link")
 
+        media_client_url, media_client_type = _media_client_url(
+            media_val, p.get("media_type"), f"/api/tg-media/product/{pid}/media"
+        )
+        demo_client_url, demo_client_type = _media_client_url(
+            demo_val, p.get("demo_type"), f"/api/tg-media/product/{pid}/demo"
+        )
         emoji_id_val = str(p.get("emoji_id") or "").strip()
         out.append({
             "id": pid,
@@ -840,11 +964,13 @@ def _serialize_products_sync(mongo_db, category: str = "all", query: str = "") -
             "type_label": CATEGORY_LABELS.get(p_type, "All Devices"),
             "description_html": sanitize_description_html(desc_raw),
             "description_text": _make_short_preview(desc_raw, name),
-            "media_url": media_val.strip() if _is_http_url(media_val) else "",
-            "media_type": str(p.get("media_type") or "") if _is_http_url(media_val) else "",
+            "media_url": media_client_url,
+            "media_type": media_client_type,
+            "media_is_proxy": media_client_url.startswith("/api/tg-media/"),
             "has_telegram_media": bool(media_val and not _is_http_url(media_val)),
-            "demo_url": demo_val.strip() if _is_http_url(demo_val) else "",
-            "demo_type": str(p.get("demo_type") or "") if _is_http_url(demo_val) else "",
+            "demo_url": demo_client_url,
+            "demo_type": demo_client_type,
+            "demo_is_proxy": demo_client_url.startswith("/api/tg-media/"),
             "has_telegram_demo": bool(demo_val and not _is_http_url(demo_val)),
             "emoji_id": emoji_id_val if _EMOJI_ID_RE.match(emoji_id_val) else "",
             "emoji_fallback": str(p.get("emoji_fallback") or "").strip(),
@@ -953,7 +1079,7 @@ def _serve_static(handler, rel_path: str) -> bool:
     }.get(ext) or (mimetypes.guess_type(target)[0] or "application/octet-stream")
     with open(target, "rb") as fh:
         content = fh.read()
-    cache = "no-store" if ext == ".html" else "public, max-age=300"
+    cache = "no-store" if ext in (".html", ".js", ".css") else "public, max-age=300"
     _bytes_response(handler, 200, content, mime, cache_control=cache)
     return True
 
@@ -1125,6 +1251,14 @@ def handle_http_request(
                 pass
             preload_ids = list(dict.fromkeys(preload_ids))[:48]
 
+            setup_client_url, setup_client_type = _media_client_url(
+                setup_url, _get_setting_sync(mongo_db, "setup_video_type", ""), "/api/tg-media/setting/setup_video"
+            )
+            start_raw = _get_setting_sync(mongo_db, "start_media_url", "")
+            start_client_url, start_client_type = _media_client_url(
+                start_raw, _get_setting_sync(mongo_db, "start_media_type", ""), "/api/tg-media/setting/start_media"
+            )
+
             _json_response(handler, 200, {
                 "ok": True,
                 "brand_name": brand or "Hack Store",
@@ -1133,8 +1267,10 @@ def handle_http_request(
                 "support_user": support_user,
                 "support_url": _support_url(support_user),
                 "global_channel_link": global_dl if _is_http_url(global_dl) else "",
-                "setup_video_url": setup_url if _is_http_url(setup_url) else "",
-                "setup_video_type": str(_get_setting_sync(mongo_db, "setup_video_type", "") or ""),
+                "start_media_url": start_client_url,
+                "start_media_type": start_client_type,
+                "setup_video_url": setup_client_url,
+                "setup_video_type": setup_client_type,
                 "setup_video_caption": _clean_html_to_text(_get_setting_sync(mongo_db, "setup_video_caption", "")),
                 "how_to_text": _clean_html_to_text(_get_setting_sync(mongo_db, "how_to_text", "")),
                 "how_to_video": how_to_vid if _is_http_url(how_to_vid) else "",
@@ -1151,6 +1287,39 @@ def handle_http_request(
                     "sold_keys": sold_keys,
                 },
             })
+            return True
+
+        # ── Public: Telegram Media Proxy (photos, videos, GIFs, demos) ──
+        if raw_path.startswith("/api/tg-media/") and method in ("GET", "HEAD"):
+            parts = [p for p in raw_path[len("/api/tg-media/"):].split("/") if p]
+            if len(parts) == 3 and parts[0] == "product" and parts[2] in ("media", "demo"):
+                try:
+                    pid = int(parts[1])
+                except ValueError:
+                    _json_response(handler, 400, {"ok": False, "error": "Invalid product ID."})
+                    return True
+                prod = mongo_db.products.find_one({"_id": pid, "is_active": 1})
+                if not prod:
+                    _json_response(handler, 404, {"ok": False, "error": "Product not found."})
+                    return True
+                if parts[2] == "demo":
+                    fid = str(prod.get("demo_url") or "").strip()
+                    mtype = str(prod.get("demo_type") or "video").strip().lower()
+                else:
+                    fid = str(prod.get("media_url") or prod.get("image_url") or "").strip()
+                    mtype = str(prod.get("media_type") or "photo").strip().lower()
+                return _stream_tg_media_response(handler, fid, bot_token, media_type=mtype)
+
+            if len(parts) == 2 and parts[0] == "setting" and parts[1] in ("setup_video", "start_media"):
+                if parts[1] == "setup_video":
+                    fid = str(_get_setting_sync(mongo_db, "setup_video_url", "") or "").strip()
+                    mtype = str(_get_setting_sync(mongo_db, "setup_video_type", "video") or "video").strip().lower()
+                else:
+                    fid = str(_get_setting_sync(mongo_db, "start_media_url", "") or "").strip()
+                    mtype = str(_get_setting_sync(mongo_db, "start_media_type", "photo") or "photo").strip().lower()
+                return _stream_tg_media_response(handler, fid, bot_token, media_type=mtype)
+
+            _json_response(handler, 404, {"ok": False, "error": "Media route not found."})
             return True
 
         # ── Public: Telegram Custom Emoji Proxy (allowlisted & cached) ──

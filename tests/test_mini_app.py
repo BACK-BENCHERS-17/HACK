@@ -215,9 +215,11 @@ class MiniAppVerificationTests(unittest.TestCase):
         out = mini_app_api.sanitize_description_html(raw)
         self.assertIn("<b>Safe</b>", out)
         self.assertIn("<i>Note</i>", out)
-        self.assertIn('class="tg-ce"', out)
+        self.assertIn('class="tg-ce tg-ce-loading"', out)
         self.assertIn('data-emoji-id="6086954744268460848"', out)
         self.assertIn('data-fallback="🔥"', out)
+        # Ensure normal Unicode emoji is NOT placed inside the span body before loading
+        self.assertIn('aria-hidden="true"></span>', out)
         self.assertNotIn("<script", out.lower())
         self.assertNotIn("<tg-emoji", out.lower())
 
@@ -521,6 +523,42 @@ class MiniAppHttpTests(unittest.TestCase):
         ok = asyncio.run(bot._pin_message_safe(ctx.bot, 1001, 555))
         self.assertTrue(ok)
         ctx.bot.pin_chat_message.assert_awaited_once_with(chat_id=1001, message_id=555, disable_notification=True)
+
+    def test_telegram_file_id_media_exposed_as_proxy_urls(self):
+        self.mongo.settings.update_one(
+            {"_id": "setup_video_url"}, {"$set": {"value": "BAACAgUAAxkBAA_SETUP_FID"}}, upsert=True
+        )
+        self.mongo.settings.update_one(
+            {"_id": "setup_video_type"}, {"$set": {"value": "video"}}, upsert=True
+        )
+        self.mongo.products.insert_one({
+            "_id": 25,
+            "name": "Video Panel",
+            "type": "root",
+            "description": "Demo ready",
+            "is_active": 1,
+            "media_url": "AgACAgUAAxkBAA_IMG_FID",
+            "media_type": "photo",
+            "demo_url": "BAACAgUAAxkBAA_DEMO_FID",
+            "demo_type": "video",
+        })
+        code, _, body = self._req("GET", "/api/bootstrap")
+        self.assertEqual(code, 200)
+        boot = json.loads(body)
+        self.assertEqual(boot["setup_video_url"], "/api/tg-media/setting/setup_video")
+        self.assertEqual(boot["setup_video_type"], "video")
+
+        code, _, body = self._req("GET", "/api/products?category=root")
+        self.assertEqual(code, 200)
+        items = json.loads(body)["items"]
+        vp = next(p for p in items if p["name"] == "Video Panel")
+        self.assertEqual(vp["media_url"], "/api/tg-media/product/25/media")
+        self.assertEqual(vp["demo_url"], "/api/tg-media/product/25/demo")
+        self.assertTrue(vp["demo_is_proxy"])
+
+        # Confirm streaming route returns 404 safely when product missing
+        code, _, _ = self._req("GET", "/api/tg-media/product/999/demo")
+        self.assertEqual(code, 404)
 
 
 if __name__ == "__main__":

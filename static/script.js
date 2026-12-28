@@ -73,8 +73,30 @@
 
   function safeUrl(url) {
     const raw = String(url || "").trim();
+    if (/^\/api\/tg-media\/[A-Za-z0-9_\/-]+$/.test(raw)) return raw;
     if (/^https?:\/\//i.test(raw) || /^upi:\/\//i.test(raw)) return raw;
     return "";
+  }
+
+  function isVideoType(url, mtype = "") {
+    const t = String(mtype || "").toLowerCase();
+    if (t === "video" || t === "animation") return true;
+    return /\.(mp4|webm|mov|m4v)(\?|$)/i.test(String(url || ""));
+  }
+
+  function renderMediaEl(url, mtype, cls = "", opts = {}) {
+    const clean = safeUrl(url);
+    if (!clean) return "";
+    if (isVideoType(clean, mtype)) {
+      const attrs = [];
+      if (opts.controls) attrs.push("controls");
+      if (opts.muted !== false) attrs.push("muted");
+      if (opts.loop !== false) attrs.push("loop");
+      if (opts.autoplay !== false) attrs.push("autoplay");
+      attrs.push("playsinline", 'preload="metadata"');
+      return `<video class="${cls}" src="${esc(clean)}" ${attrs.join(" ")}></video>`;
+    }
+    return `<img class="${cls}" src="${esc(clean)}" alt="${esc(opts.alt || "Media")}" loading="${opts.eager ? "eager" : "lazy"}" />`;
   }
 
   function fmtInr(paise) {
@@ -591,10 +613,8 @@
   function spotlightCardHtml(p, i) {
     const inStock = p.total_stock > 0;
     const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "TBA";
-    const mediaHtml = p.media_url
-      ? (p.media_type === "video"
-          ? `<video src="${esc(safeUrl(p.media_url))}" muted loop playsinline autoplay></video>`
-          : `<img src="${esc(safeUrl(p.media_url))}" alt="${esc(p.name)}" loading="lazy" />`)
+    const mediaHtml = p.media_url && p.media_type !== "link"
+      ? renderMediaEl(p.media_url, p.media_type, "", { alt: p.name })
       : `<div class="spot-center-ce">${productCe(p, "tg-ce-banner")}</div>`;
     return `
       <div class="spotlight-card anim-item" style="--i:${i}" data-open-product="${p.id}" role="button" tabindex="0">
@@ -618,10 +638,8 @@
   function productRowHtml(p, i) {
     const inStock = p.total_stock > 0;
     const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "TBA";
-    const iconInner = p.media_url
-      ? (p.media_type === "video"
-          ? `<video src="${esc(safeUrl(p.media_url))}" muted loop playsinline autoplay></video>`
-          : `<img src="${esc(safeUrl(p.media_url))}" alt="${esc(p.name)}" loading="lazy" />`)
+    const iconInner = p.media_url && p.media_type !== "link"
+      ? renderMediaEl(p.media_url, p.media_type, "", { alt: p.name })
       : productCe(p, "tg-ce-lg");
 
     return `
@@ -648,10 +666,8 @@
   function productCardHtml(p, i) {
     const inStock = p.total_stock > 0;
     const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "TBA";
-    const mediaHtml = p.media_url
-      ? (p.media_type === "video"
-          ? `<video src="${esc(safeUrl(p.media_url))}" muted loop playsinline autoplay></video>`
-          : `<img src="${esc(safeUrl(p.media_url))}" alt="${esc(p.name)}" loading="lazy" />`)
+    const mediaHtml = p.media_url && p.media_type !== "link"
+      ? renderMediaEl(p.media_url, p.media_type, "", { alt: p.name })
       : `<div class="banner-center-emoji">${productCe(p, "tg-ce-banner")}</div>`;
 
     return `
@@ -710,6 +726,10 @@
     const spotlight = pool.slice(0, 5);
     const listItems = pool.slice(0, 6);
 
+    const startMediaHtml = (b.start_media_url && b.start_media_type !== "link")
+      ? `<div class="anim-item" style="--i:0;margin-bottom:12px;border-radius:16px;overflow:hidden;border:1px solid var(--sep);background:#0f141d;">${renderMediaEl(b.start_media_url, b.start_media_type, "sheet-media", { controls: isVideoType(b.start_media_url, b.start_media_type), alt: b.brand_name || "Store Banner", eager: true })}</div>`
+      : "";
+
     return `
       <div class="search-box">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -717,6 +737,8 @@
       </div>
 
       ${categoryPillsHtml("all", true)}
+
+      ${startMediaHtml}
 
       ${spotlight.length ? `
         <div class="section-head" style="margin-top:4px;">
@@ -1034,17 +1056,24 @@
     state.selectedPlanId = firstInStock ? firstInStock.id : null;
 
     let mediaBlock = "";
-    if (p.media_url) {
-      mediaBlock = p.media_type === "video"
-        ? `<video class="sheet-media" src="${esc(safeUrl(p.media_url))}" controls playsinline></video>`
-        : `<img class="sheet-media" src="${esc(safeUrl(p.media_url))}" alt="${esc(p.name)}" />`;
+    if (p.media_url && p.media_type !== "link") {
+      mediaBlock = renderMediaEl(p.media_url, p.media_type, "sheet-media", {
+        controls: isVideoType(p.media_url, p.media_type),
+        muted: !isVideoType(p.media_url, p.media_type),
+        alt: p.name,
+        eager: true,
+      });
     } else if (p.emoji_id) {
       mediaBlock = `<div class="sheet-emoji-hero">${ceHtml(p.emoji_id, p.emoji_fallback || "🎮", "tg-ce-banner")}</div>`;
     }
 
     const actionLinks = [];
     if (p.demo_url) {
-      actionLinks.push(`<button class="btn btn-secondary btn-sm" data-open-url="${esc(safeUrl(p.demo_url))}" type="button">Watch Demo</button>`);
+      if (p.demo_is_proxy || isVideoType(p.demo_url, p.demo_type)) {
+        actionLinks.push(`<button class="btn btn-secondary btn-sm" data-open-demo="${p.id}" type="button">Watch Demo</button>`);
+      } else {
+        actionLinks.push(`<button class="btn btn-secondary btn-sm" data-open-url="${esc(safeUrl(p.demo_url))}" type="button">Watch Demo</button>`);
+      }
     }
     if (p.download_link) {
       actionLinks.push(`<button class="btn btn-secondary btn-sm" data-open-url="${esc(safeUrl(p.download_link))}" type="button">Download APK</button>`);
@@ -1248,15 +1277,51 @@
     }
   }
 
+  function openDemoSheet(productId) {
+    const pool = state.products.concat(state.allProducts);
+    const p = pool.find((item) => item.id === Number(productId));
+    if (!p || !p.demo_url) return toast("Demo not uploaded yet.");
+    const demoUrl = safeUrl(p.demo_url);
+    openSheet({
+      titleHtml: `${productCe(p, "tg-ce-md")}<span>${esc(p.name)} — Demo</span>`,
+      bodyHtml: renderMediaEl(demoUrl, p.demo_type || "video", "sheet-media", {
+        controls: true,
+        muted: false,
+        loop: false,
+        autoplay: true,
+        alt: `${p.name} demo`,
+        eager: true,
+      }),
+      footerHtml: `<button class="btn btn-primary btn-block" data-open-product="${p.id}" type="button">Back to Panel</button>`,
+    });
+  }
+
   function openSetupSheet() {
     const b = state.bootstrap || {};
-    const vid = safeUrl(b.setup_video_url || b.how_to_video);
+    const setupUrl = safeUrl(b.setup_video_url);
+    const guideLink = safeUrl(b.how_to_video);
+    const inlineMedia = setupUrl && b.setup_video_type !== "link"
+      ? renderMediaEl(setupUrl, b.setup_video_type || "video", "sheet-media", {
+          controls: true,
+          muted: false,
+          loop: false,
+          autoplay: true,
+          alt: "Setup Guide Video",
+          eager: true,
+        })
+      : (guideLink && isVideoType(guideLink)
+          ? renderMediaEl(guideLink, "video", "sheet-media", { controls: true, muted: false, loop: false, autoplay: false })
+          : "");
     openSheet({
       titleHtml: `${uiCe("rocket", "🚀", "tg-ce-md")}<span>Setup Guide</span>`,
       bodyHtml: `
+        ${inlineMedia}
         <p class="muted" style="margin-top:0;">${esc(b.setup_video_caption || b.how_to_text || "Follow the quick setup guide to activate your key.")}</p>
-        ${vid && /\.(mp4|webm|mov)(\?|$)/i.test(vid) ? `<video class="sheet-media" src="${esc(vid)}" controls playsinline></video>` : ""}
-        ${vid ? `<button class="btn btn-primary btn-block" data-open-url="${esc(vid)}" type="button">Watch Setup Video</button>` : `<div class="empty-state"><p>Setup video is not configured yet.</p></div>`}`,
+        <div class="row-actions" style="flex-direction:column;">
+          ${guideLink ? `<button class="btn btn-primary btn-block" data-open-url="${esc(guideLink)}" type="button">Open Tutorial / Channel</button>` : ""}
+          ${safeUrl(b.global_channel_link) ? `<button class="btn btn-secondary btn-block" data-open-url="${esc(safeUrl(b.global_channel_link))}" type="button">Open Download Channel</button>` : ""}
+        </div>
+        ${!inlineMedia && !guideLink ? `<div class="empty-state"><p>Setup video is not configured yet.</p></div>` : ""}`,
     });
   }
 
@@ -1319,6 +1384,7 @@
       return setActiveTab(target.dataset.tab);
     }
     if (target.dataset.openProduct) return openProductSheet(target.dataset.openProduct);
+    if (target.dataset.openDemo) return openDemoSheet(target.dataset.openDemo);
     if (target.dataset.openUrl) return openExternal(target.dataset.openUrl);
     if (target.dataset.copy) return copyText(target.dataset.copy, target.dataset.copyMsg || "Copied", target);
 
@@ -1445,11 +1511,6 @@
   async function loadBootstrap() {
     state.bootstrap = await api("/api/bootstrap");
     state.customEmojis = (state.bootstrap && state.bootstrap.custom_emojis) || {};
-    const preloadIds = (state.bootstrap && state.bootstrap.preload_emoji_ids) || [];
-    if (preloadIds.length) {
-      // Preload in parallel immediately so custom emojis pop in straight away without normal emoji flash
-      preloadCustomEmojis(preloadIds).catch(() => {});
-    }
   }
   async function loadProducts(signal = undefined) {
     const qs = new URLSearchParams();
@@ -1514,6 +1575,14 @@
         loadMe(),
         loadKeys(),
       ]);
+      // Preload premium emojis (wait up to 1.4s so they appear directly on first frame without flashing!)
+      const preloadIds = (state.bootstrap && state.bootstrap.preload_emoji_ids) || [];
+      if (preloadIds.length) {
+        await Promise.race([
+          preloadCustomEmojis(preloadIds),
+          new Promise((r) => setTimeout(r, 1400)),
+        ]);
+      }
       render();
       handleStartParam();
     } catch (err) {
