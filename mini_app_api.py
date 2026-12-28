@@ -1,0 +1,1650 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""HTTP API & static asset handler for the Hack Store Telegram Mini App.
+
+Runs inside the existing ThreadingHTTPServer (HealthServer) with synchronous
+PyMongo calls so there are zero cross-event-loop issues and zero extra servers.
+"""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import hashlib
+import hmac
+import html
+import json
+import logging
+import mimetypes
+import os
+import re
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from urllib.parse import parse_qsl, parse_qs, quote, unquote
+from urllib.request import Request, urlopen
+
+from pymongo import ASCENDING, DESCENDING, ReturnDocument
+from pymongo.errors import DuplicateKeyError
+
+import razorpay_checkout
+
+logger = logging.getLogger(__name__)
+
+STATIC_DIR = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "static"))
+MAX_JSON_BODY_BYTES = 64 * 1024
+INIT_DATA_MAX_AGE_SECONDS = 86400  # 24 hours
+DEFAULT_MIN_TOPUP_PAISE = 1000     # Rs. 10
+DEFAULT_MAX_TOPUP_PAISE = 5000000  # Rs. 50,000
+MAX_CUSTOM_EMOJI_BYTES = 512 * 1024
+MAX_CUSTOM_EMOJI_CACHE = 250
+NEGATIVE_EMOJI_CACHE_TTL = 300.0
+EMOJI_ALLOWLIST_TTL = 30.0
+_EMOJI_ID_RE = re.compile(r"^\d{5,24}$")
+_TG_EMOJI_ID_FIND_RE = re.compile(r'<tg-emoji[^>]*\bemoji-id=["\'](\d{5,24})["\'][^>]*>(.*?)</tg-emoji>', re.I | re.S)
+
+_EMOJI_CACHE_LOCK = threading.Lock()
+_EMOJI_CACHE: Dict[str, Tuple[str, bytes, str]] = {}  # id -> (format, bytes, content_type)
+_EMOJI_NEG_CACHE: Dict[str, float] = {}             # id -> monotonic expiry
+_EMOJI_ALLOWLIST_CACHE: Tuple[float, Set[str]] = (0.0, set())
+
+
+def clear_emoji_caches():
+    """Clear in-memory custom emoji and allowlist caches (used by tests/refresh)."""
+    global _EMOJI_ALLOWLIST_CACHE
+    with _EMOJI_CACHE_LOCK:
+        _EMOJI_CACHE.clear()
+        _EMOJI_NEG_CACHE.clear()
+        _EMOJI_ALLOWLIST_CACHE = (0.0, set())
+
+CATEGORY_LABELS = {
+    "root": "Root Only",
+    "nonroot": "Non-Root Only",
+    "ios": "iOS / iPad",
+    "pc": "PC / Emulator",
+    "both": "All Devices",
+}
+
+_TG_EMOJI_RE = re.compile(r"<tg-emoji[^>]*>(.*?)</tg-emoji>", re.I | re.S)
+_BR_RE = re.compile(r"<br\s*/?>", re.I)
+_ALLOWED_TAG_RE = re.compile(r"</?(b|strong|i|em|u|code|blockquote)\b[^>]*>", re.I)
+_ANY_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _normalize_category(raw: Optional[str]) -> str:
+    val = str(raw or "").strip().lower().replace("-", "").replace("_", "").replace(" ", "")
+    if val == "root":
+        return "root"
+    if val == "nonroot":
+        return "nonroot"
+    if val in ("ios", "iphone", "ipad", "apple"):
+        return "ios"
+    if val in ("pc", "windows", "desktop", "emulator"):
+        return "pc"
+    if val == "both":
+        return "both"
+    return "all"
+
+
+def _is_http_url(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    low = value.strip().lower()
+    return low.startswith("https://") or low.startswith("http://")
+
+
+def _clean_html_to_text(raw: Any) -> str:
+    text = str(raw or "")
+    text = _TG_EMOJI_RE.sub(lambda m: m.group(1), text)
+    text = _BR_RE.sub("\n", text)
+    text = _ANY_TAG_RE.sub("", text)
+    text = html.unescape(text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def sanitize_description_html(raw: Any) -> str:
+    """Escape everything except a tiny safe formatting allow-list.
+
+    Preserves Telegram custom emoji tags as safe ``<span class="tg-ce">``
+    placeholders so the Mini App renders the exact same premium emojis.
+    """
+    text = str(raw or "")
+    tokens: List[Tuple[str, str]] = []
+
+    def _stash_tg_emoji(match: re.Match) -> str:
+        eid = match.group(1)
+        fallback_raw = _ANY_TAG_RE.sub("", html.unescape(match.group(2) or "")).strip()[:8] or "✨"
+        safe_fb = html.escape(fallback_raw, quote=True)
+        idx = len(tokens)
+        marker = f"\x00CE{idx}\x00"
+        safe_span = (
+            f'<span class="tg-ce" data-emoji-id="{eid}" '
+            f'data-fallback="{safe_fb}">{safe_fb}</span>'
+        )
+        tokens.append((marker, safe_span))
+        return marker
+
+    def _stash(match: re.Match) -> str:
+        full = match.group(0)
+        tag = match.group(1).lower()
+        is_close = full.lstrip().startswith("</")
+        idx = len(tokens)
+        marker = f"\x00TAG{idx}\x00"
+        safe = f"</{tag}>" if is_close else f"<{tag}>"
+        tokens.append((marker, safe))
+        return marker
+
+    text = _TG_EMOJI_ID_FIND_RE.sub(_stash_tg_emoji, text)
+    text = _TG_EMOJI_RE.sub(lambda m: m.group(1), text)
+    text = _BR_RE.sub("\n", text)
+    text = _ALLOWED_TAG_RE.sub(_stash, text)
+    text = _ANY_TAG_RE.sub("", text)
+    text = html.unescape(text)
+    escaped = html.escape(text, quote=True)
+    for marker, safe_tag in tokens:
+        escaped = escaped.replace(html.escape(marker, quote=True), safe_tag).replace(marker, safe_tag)
+    return escaped.replace("\n", "<br>")
+
+
+def _collect_allowed_emoji_ids(
+    mongo_db,
+    custom_emojis: Optional[Dict[str, Tuple[str, str]]] = None,
+) -> Set[str]:
+    """Build a short-lived allowlist of Telegram custom emoji IDs used in this store."""
+    global _EMOJI_ALLOWLIST_CACHE
+    now = time.monotonic()
+    with _EMOJI_CACHE_LOCK:
+        cached_at, cached_set = _EMOJI_ALLOWLIST_CACHE
+        if cached_set and (now - cached_at) < EMOJI_ALLOWLIST_TTL:
+            return cached_set
+
+    ids: Set[str] = set()
+    if isinstance(custom_emojis, dict):
+        for pair in custom_emojis.values():
+            if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                eid = str(pair[1] or "").strip()
+                if _EMOJI_ID_RE.match(eid):
+                    ids.add(eid)
+
+    try:
+        for p in mongo_db.products.find({}, {"emoji_id": 1, "description": 1}):
+            eid = str(p.get("emoji_id") or "").strip()
+            if _EMOJI_ID_RE.match(eid):
+                ids.add(eid)
+            desc = str(p.get("description") or "")
+            for m in _TG_EMOJI_ID_FIND_RE.finditer(desc):
+                ids.add(m.group(1))
+    except Exception:
+        pass
+
+    try:
+        for s in mongo_db.settings.find({}, {"value": 1}):
+            val = s.get("value")
+            if isinstance(val, str) and "<tg-emoji" in val:
+                for m in _TG_EMOJI_ID_FIND_RE.finditer(val):
+                    ids.add(m.group(1))
+    except Exception:
+        pass
+
+    with _EMOJI_CACHE_LOCK:
+        _EMOJI_ALLOWLIST_CACHE = (now, ids)
+    return ids
+
+
+def _fetch_tg_json(url: str, timeout: float = 6.0) -> Optional[Dict[str, Any]]:
+    req = Request(url, headers={"User-Agent": "HackStoreMiniApp/1.0"})
+    with urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read(256 * 1024).decode("utf-8"))
+        return data if isinstance(data, dict) else None
+
+
+def _fetch_tg_bytes(url: str, max_bytes: int = MAX_CUSTOM_EMOJI_BYTES, timeout: float = 8.0) -> Optional[bytes]:
+    req = Request(url, headers={"User-Agent": "HackStoreMiniApp/1.0"})
+    with urlopen(req, timeout=timeout) as resp:
+        raw = resp.read(max_bytes + 1)
+        if not raw or len(raw) > max_bytes:
+            return None
+        return raw
+
+
+def _store_emoji_cache(emoji_id: str, fmt: str, data: bytes, content_type: str):
+    with _EMOJI_CACHE_LOCK:
+        if len(_EMOJI_CACHE) >= MAX_CUSTOM_EMOJI_CACHE and emoji_id not in _EMOJI_CACHE:
+            # Drop oldest inserted entry
+            oldest = next(iter(_EMOJI_CACHE))
+            _EMOJI_CACHE.pop(oldest, None)
+        _EMOJI_CACHE[emoji_id] = (fmt, data, content_type)
+        _EMOJI_NEG_CACHE.pop(emoji_id, None)
+
+
+def _fetch_custom_emoji_asset(
+    emoji_id: str,
+    bot_token: str,
+    *,
+    sticker_fetcher: Optional[Callable[[List[str]], Dict[str, Any]]] = None,
+) -> Optional[Tuple[str, bytes, str]]:
+    """Fetch & cache one Telegram custom emoji sticker without exposing BOT_TOKEN."""
+    if not _EMOJI_ID_RE.match(emoji_id) or not bot_token:
+        return None
+    now = time.monotonic()
+    with _EMOJI_CACHE_LOCK:
+        hit = _EMOJI_CACHE.get(emoji_id)
+        if hit:
+            return hit
+        neg_exp = _EMOJI_NEG_CACHE.get(emoji_id)
+        if neg_exp and neg_exp > now:
+            return None
+
+    try:
+        if sticker_fetcher is not None:
+            result = sticker_fetcher([emoji_id]).get(emoji_id)
+            if result:
+                fmt, raw, ct = result
+                _store_emoji_cache(emoji_id, fmt, raw, ct)
+                return fmt, raw, ct
+            with _EMOJI_CACHE_LOCK:
+                _EMOJI_NEG_CACHE[emoji_id] = now + NEGATIVE_EMOJI_CACHE_TTL
+            return None
+
+        base_api = f"https://api.telegram.org/bot{bot_token}"
+        ids_param = quote(json.dumps([emoji_id]))
+        res = _fetch_tg_json(f"{base_api}/getCustomEmojiStickers?custom_emoji_ids={ids_param}")
+        stickers = (res or {}).get("result") if (res or {}).get("ok") else None
+        if not isinstance(stickers, list) or not stickers:
+            raise ValueError("Sticker not found")
+        sticker = stickers[0]
+        file_id = sticker.get("file_id")
+        if not file_id:
+            raise ValueError("Missing file_id")
+        is_video = bool(sticker.get("is_video"))
+        is_animated = bool(sticker.get("is_animated"))
+
+        file_res = _fetch_tg_json(f"{base_api}/getFile?file_id={quote(str(file_id))}")
+        file_path = ((file_res or {}).get("result") or {}).get("file_path") if (file_res or {}).get("ok") else None
+        if not file_path:
+            raise ValueError("Missing file_path")
+
+        raw = _fetch_tg_bytes(f"https://api.telegram.org/file/bot{bot_token}/{quote(str(file_path))}")
+        if not raw:
+            raise ValueError("Empty sticker file")
+
+        if is_video or str(file_path).lower().endswith(".webm"):
+            fmt, content_type, payload = "webm", "video/webm", raw
+        elif is_animated or str(file_path).lower().endswith(".tgs"):
+            try:
+                payload = gzip.decompress(raw)
+                if len(payload) > MAX_CUSTOM_EMOJI_BYTES * 2:
+                    raise ValueError("Decompressed Lottie too large")
+                fmt, content_type = "tgs", "application/json; charset=utf-8"
+            except Exception:
+                # Fall back to static thumbnail if present
+                thumb_id = ((sticker.get("thumbnail") or sticker.get("thumb") or {}).get("file_id"))
+                if not thumb_id:
+                    raise
+                t_res = _fetch_tg_json(f"{base_api}/getFile?file_id={quote(str(thumb_id))}")
+                t_path = ((t_res or {}).get("result") or {}).get("file_path") if (t_res or {}).get("ok") else None
+                if not t_path:
+                    raise
+                t_bytes = _fetch_tg_bytes(f"https://api.telegram.org/file/bot{bot_token}/{quote(str(t_path))}")
+                if not t_bytes:
+                    raise
+                fmt, content_type, payload = "webp", "image/webp", t_bytes
+        else:
+            fmt = "png" if str(file_path).lower().endswith(".png") else "webp"
+            content_type = "image/png" if fmt == "png" else "image/webp"
+            payload = raw
+
+        _store_emoji_cache(emoji_id, fmt, payload, content_type)
+        return fmt, payload, content_type
+    except Exception as exc:
+        logger.debug("Custom emoji fetch skipped (%s).", type(exc).__name__)
+        with _EMOJI_CACHE_LOCK:
+            _EMOJI_NEG_CACHE[emoji_id] = now + NEGATIVE_EMOJI_CACHE_TTL
+        return None
+
+
+def _warm_custom_emoji_batch(emoji_ids: List[str], bot_token: str) -> Dict[str, str]:
+    """Batch-resolve Telegram custom emoji stickers in ONE API call."""
+    clean = list(dict.fromkeys(e for e in emoji_ids if _EMOJI_ID_RE.match(e)))[:40]
+    formats: Dict[str, str] = {}
+    missing: List[str] = []
+    now = time.monotonic()
+    with _EMOJI_CACHE_LOCK:
+        for eid in clean:
+            hit = _EMOJI_CACHE.get(eid)
+            if hit:
+                formats[eid] = hit[0]
+            elif (_EMOJI_NEG_CACHE.get(eid) or 0) <= now:
+                missing.append(eid)
+
+    if not missing or not bot_token:
+        return formats
+
+    try:
+        base_api = f"https://api.telegram.org/bot{bot_token}"
+        ids_param = quote(json.dumps(missing))
+        res = _fetch_tg_json(f"{base_api}/getCustomEmojiStickers?custom_emoji_ids={ids_param}", timeout=8.0)
+        stickers = (res or {}).get("result") if (res or {}).get("ok") else None
+        if not isinstance(stickers, list):
+            return formats
+        found: Set[str] = set()
+        for sticker in stickers:
+            eid = str(sticker.get("custom_emoji_id") or "")
+            if not _EMOJI_ID_RE.match(eid):
+                continue
+            found.add(eid)
+            file_id = sticker.get("file_id")
+            if not file_id:
+                continue
+            try:
+                file_res = _fetch_tg_json(f"{base_api}/getFile?file_id={quote(str(file_id))}")
+                file_path = ((file_res or {}).get("result") or {}).get("file_path") if (file_res or {}).get("ok") else None
+                if not file_path:
+                    continue
+                raw = _fetch_tg_bytes(f"https://api.telegram.org/file/bot{bot_token}/{quote(str(file_path))}")
+                if not raw:
+                    continue
+                if sticker.get("is_video") or str(file_path).lower().endswith(".webm"):
+                    fmt, ct, payload = "webm", "video/webm", raw
+                elif sticker.get("is_animated") or str(file_path).lower().endswith(".tgs"):
+                    payload = gzip.decompress(raw)
+                    if len(payload) > MAX_CUSTOM_EMOJI_BYTES * 2:
+                        continue
+                    fmt, ct = "tgs", "application/json; charset=utf-8"
+                else:
+                    fmt = "png" if str(file_path).lower().endswith(".png") else "webp"
+                    ct = "image/png" if fmt == "png" else "image/webp"
+                    payload = raw
+                _store_emoji_cache(eid, fmt, payload, ct)
+                formats[eid] = fmt
+            except Exception:
+                continue
+        with _EMOJI_CACHE_LOCK:
+            for eid in missing:
+                if eid not in found:
+                    _EMOJI_NEG_CACHE[eid] = now + NEGATIVE_EMOJI_CACHE_TTL
+    except Exception as exc:
+        logger.debug("Custom emoji batch skipped (%s).", type(exc).__name__)
+    return formats
+
+
+def verify_telegram_init_data(
+    init_data: str,
+    bot_token: str,
+    *,
+    max_age_seconds: int = INIT_DATA_MAX_AGE_SECONDS,
+    now_ts: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Verify Telegram WebApp initData HMAC-SHA256 signature.
+
+    Returns the parsed user dict (plus ``auth_date``) on success, or ``None``
+    if the header is missing, malformed, tampered with, or expired.
+    """
+    if not init_data or not bot_token or not isinstance(init_data, str):
+        return None
+    if len(init_data) > 8192:
+        return None
+    try:
+        pairs = parse_qsl(init_data, keep_blank_values=True, strict_parsing=False)
+    except Exception:
+        return None
+    if not pairs:
+        return None
+
+    data: Dict[str, str] = {}
+    received_hash = ""
+    for k, v in pairs:
+        if k == "hash":
+            received_hash = v
+        else:
+            data[k] = v
+
+    if not received_hash or not re.fullmatch(r"[0-9a-fA-F]{64}", received_hash):
+        return None
+
+    data_check_string = "\n".join(f"{k}={data[k]}" for k in sorted(data.keys()))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+    expected_hash = hmac.new(
+        secret_key, data_check_string.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+    if not hmac.compare_digest(expected_hash.lower(), received_hash.lower()):
+        return None
+
+    auth_date_raw = data.get("auth_date", "")
+    try:
+        auth_date = int(auth_date_raw)
+    except (TypeError, ValueError):
+        return None
+
+    current = int(time.time()) if now_ts is None else int(now_ts)
+    if auth_date > current + 300:
+        return None
+    if max_age_seconds > 0 and (current - auth_date) > max_age_seconds:
+        return None
+
+    user_raw = data.get("user")
+    if not user_raw:
+        return None
+    try:
+        user_obj = json.loads(user_raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(user_obj, dict):
+        return None
+    try:
+        uid = int(user_obj.get("id"))
+    except (TypeError, ValueError):
+        return None
+    if uid <= 0:
+        return None
+
+    return {
+        "id": uid,
+        "first_name": str(user_obj.get("first_name") or "")[:128],
+        "last_name": str(user_obj.get("last_name") or "")[:128],
+        "username": str(user_obj.get("username") or "").lstrip("@")[:64],
+        "photo_url": str(user_obj.get("photo_url") or "") if _is_http_url(user_obj.get("photo_url")) else "",
+        "auth_date": auth_date,
+    }
+
+
+def _json_response(handler, status: int, payload: Dict[str, Any]):
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.end_headers()
+    if handler.command != "HEAD":
+        handler.wfile.write(body)
+
+
+def _bytes_response(handler, status: int, body: bytes, content_type: str, cache_control: str = "no-store"):
+    handler.send_response(status)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Cache-Control", cache_control)
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.end_headers()
+    if handler.command != "HEAD":
+        handler.wfile.write(body)
+
+
+def _read_json_body(handler) -> Optional[Dict[str, Any]]:
+    raw_len = handler.headers.get("Content-Length")
+    if not raw_len:
+        return {}
+    try:
+        length = int(raw_len)
+    except ValueError:
+        return None
+    if length < 0 or length > MAX_JSON_BODY_BYTES:
+        return None
+    if length == 0:
+        return {}
+    try:
+        raw = handler.rfile.read(length)
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _get_setting_sync(mongo_db, key: str, default: Any = "") -> Any:
+    doc = mongo_db.settings.find_one({"_id": key})
+    if doc and doc.get("value") is not None:
+        return doc["value"]
+    return default
+
+
+def _is_active_reseller_sync(mongo_db, user_id: int) -> Tuple[bool, float]:
+    user = mongo_db.users.find_one({"_id": user_id})
+    if not user or not user.get("is_reseller"):
+        return False, 0.0
+    expiry_str = user.get("reseller_expiry")
+    if not expiry_str:
+        return False, 0.0
+    try:
+        expiry = datetime.fromisoformat(str(expiry_str))
+        if datetime.now() < expiry:
+            return True, max(0.0, min(95.0, float(user.get("reseller_discount", 0.0))))
+    except Exception:
+        return False, 0.0
+    return False, 0.0
+
+
+def _ensure_user_sync(mongo_db, auth_user: Dict[str, Any]) -> Dict[str, Any]:
+    uid = auth_user["id"]
+    now_iso = datetime.now().isoformat()
+    first_name = auth_user.get("first_name") or "User"
+    username = auth_user.get("username") or ""
+    mongo_db.users.update_one(
+        {"_id": uid},
+        {
+            "$set": {
+                "user_id": uid,
+                "chat_id": uid,
+                "username": username,
+                "first_name": first_name,
+                "last_active": now_iso,
+            },
+            "$setOnInsert": {
+                "_id": uid,
+                "joined_date": now_iso,
+                "balance": 0,
+                "is_banned": 0,
+                "verified": 1,
+                "total_spent": 0,
+                "referrer_id": None,
+                "total_referrals": 0,
+                "referral_earnings": 0,
+            },
+        },
+        upsert=True,
+    )
+    doc = mongo_db.users.find_one({"_id": uid}) or {}
+    return doc
+
+
+def _support_url(support_user: str) -> str:
+    raw = str(support_user or "").strip()
+    if not raw:
+        return ""
+    if _is_http_url(raw):
+        return raw
+    handle = raw.lstrip("@")
+    if re.fullmatch(r"[A-Za-z0-9_]{3,64}", handle):
+        return f"https://t.me/{handle}"
+    return ""
+
+
+def _serialize_products_sync(mongo_db, category: str = "all", query: str = "") -> List[Dict[str, Any]]:
+    norm_cat = _normalize_category(category)
+    find_q: Dict[str, Any] = {"is_active": 1}
+    if norm_cat in ("root", "nonroot", "ios", "pc"):
+        find_q["type"] = {"$in": [norm_cat, "both"]}
+
+    products = list(mongo_db.products.find(find_q).sort("name", ASCENDING))
+    if not products:
+        return []
+
+    prod_ids = [p["_id"] for p in products]
+    plans_by_prod: Dict[int, List[Dict[str, Any]]] = {}
+    all_plan_ids: List[int] = []
+    for pl in mongo_db.plans.find({"product_id": {"$in": prod_ids}}).sort("price", ASCENDING):
+        pid = int(pl["product_id"])
+        plans_by_prod.setdefault(pid, []).append(pl)
+        all_plan_ids.append(pl["_id"])
+
+    stock_by_plan: Dict[int, int] = {}
+    if all_plan_ids:
+        agg = mongo_db.keys.aggregate([
+            {"$match": {"plan_id": {"$in": all_plan_ids}, "is_sold": 0}},
+            {"$group": {"_id": "$plan_id", "count": {"$sum": 1}}},
+        ])
+        for row in agg:
+            stock_by_plan[int(row["_id"])] = int(row["count"])
+
+    q_low = (query or "").strip().lower()
+    out: List[Dict[str, Any]] = []
+    for p in products:
+        pid = int(p["_id"])
+        p_type = _normalize_category(p.get("type") or "both")
+        if p_type == "all":
+            p_type = "both"
+        name = str(p.get("name") or "Panel")
+        desc_raw = str(p.get("description") or "")
+        desc_text = _clean_html_to_text(desc_raw)
+
+        if q_low and q_low not in name.lower() and q_low not in desc_text.lower() and q_low not in p_type:
+            continue
+
+        raw_plans = plans_by_prod.get(pid, [])
+        plans_out = []
+        total_stock = 0
+        min_price = None
+        for pl in raw_plans:
+            pl_id = int(pl["_id"])
+            price_paise = int(pl.get("price") or 0)
+            cnt = stock_by_plan.get(pl_id, 0)
+            total_stock += cnt
+            if min_price is None or price_paise < min_price:
+                min_price = price_paise
+            plans_out.append({
+                "id": pl_id,
+                "duration": str(pl.get("duration") or "Plan"),
+                "price_paise": price_paise,
+                "stock": cnt,
+            })
+
+        media_val = p.get("media_url") or p.get("image_url")
+        demo_val = p.get("demo_url")
+        dl_val = p.get("download_link")
+
+        emoji_id_val = str(p.get("emoji_id") or "").strip()
+        out.append({
+            "id": pid,
+            "name": name,
+            "type": p_type,
+            "type_label": CATEGORY_LABELS.get(p_type, "All Devices"),
+            "description_html": sanitize_description_html(desc_raw),
+            "description_text": desc_text,
+            "media_url": media_val.strip() if _is_http_url(media_val) else "",
+            "media_type": str(p.get("media_type") or "") if _is_http_url(media_val) else "",
+            "has_telegram_media": bool(media_val and not _is_http_url(media_val)),
+            "demo_url": demo_val.strip() if _is_http_url(demo_val) else "",
+            "demo_type": str(p.get("demo_type") or "") if _is_http_url(demo_val) else "",
+            "has_telegram_demo": bool(demo_val and not _is_http_url(demo_val)),
+            "emoji_id": emoji_id_val if _EMOJI_ID_RE.match(emoji_id_val) else "",
+            "emoji_fallback": str(p.get("emoji_fallback") or "").strip(),
+            "download_link": dl_val.strip() if _is_http_url(dl_val) else "",
+            "total_stock": total_stock,
+            "from_price_paise": min_price,
+            "plans": plans_out,
+        })
+    return out
+
+
+def _next_seq_sync(mongo_db, name: str) -> int:
+    doc = mongo_db.counters.find_one_and_update(
+        {"_id": name},
+        {"$inc": {"seq": 1}},
+        upsert=True,
+        return_document=ReturnDocument.AFTER,
+    )
+    return int(doc["seq"])
+
+
+def _calc_expiry_iso(duration: str) -> Tuple[str, str]:
+    now = datetime.now()
+    days = 30
+    digits = "".join(filter(str.isdigit, str(duration or "")))
+    if digits:
+        try:
+            parsed = int(digits)
+            if 1 <= parsed <= 3650:
+                days = parsed
+        except ValueError:
+            pass
+    return now.isoformat(), (now + timedelta(days=days)).isoformat()
+
+
+def _claim_and_deliver_key_sync(
+    mongo_db, user_id: int, plan_id: int, amount_paise: int
+) -> Tuple[bool, str, Dict[str, Any]]:
+    plan = mongo_db.plans.find_one({"_id": int(plan_id)})
+    if not plan:
+        return False, "Plan not found.", {}
+    product = mongo_db.products.find_one({"_id": plan["product_id"]})
+    product_name = str(product.get("name") or "Unknown") if product else "Unknown"
+    dl_link = str(product.get("download_link") or "") if product else ""
+    if not _is_http_url(dl_link):
+        dl_link = ""
+
+    purchase_iso, expiry_iso = _calc_expiry_iso(str(plan.get("duration") or "30 Days"))
+    key_doc = mongo_db.keys.find_one_and_update(
+        {"plan_id": int(plan_id), "is_sold": 0},
+        {
+            "$set": {
+                "is_sold": 1,
+                "sold_to": int(user_id),
+                "purchase_date": purchase_iso,
+                "expiry_date": expiry_iso,
+            }
+        },
+        return_document=ReturnDocument.AFTER,
+    )
+    if not key_doc:
+        return False, "Out of stock.", {}
+
+    purchase_id = _next_seq_sync(mongo_db, "purchases")
+    mongo_db.purchases.insert_one({
+        "_id": purchase_id,
+        "user_id": int(user_id),
+        "plan_id": int(plan_id),
+        "key_id": key_doc["_id"],
+        "amount": int(amount_paise),
+        "purchase_date": purchase_iso,
+    })
+    return True, "Success", {
+        "key": str(key_doc["key_value"]),
+        "expiry": expiry_iso,
+        "purchase_date": purchase_iso,
+        "product": product_name,
+        "duration": str(plan.get("duration") or ""),
+        "download_link": dl_link,
+    }
+
+
+def _serve_static(handler, rel_path: str) -> bool:
+    clean = unquote(rel_path).replace("\\", "/")
+    if "\x00" in clean:
+        _json_response(handler, 400, {"ok": False, "error": "Invalid path"})
+        return True
+    target = os.path.realpath(os.path.join(STATIC_DIR, clean.lstrip("/")))
+    if target != STATIC_DIR and not target.startswith(STATIC_DIR + os.sep):
+        _json_response(handler, 403, {"ok": False, "error": "Forbidden"})
+        return True
+    if not os.path.isfile(target):
+        return False
+    ext = os.path.splitext(target)[1].lower()
+    mime = {
+        ".html": "text/html; charset=utf-8",
+        ".css": "text/css; charset=utf-8",
+        ".js": "application/javascript; charset=utf-8",
+        ".json": "application/json; charset=utf-8",
+        ".svg": "image/svg+xml",
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".ico": "image/x-icon",
+    }.get(ext) or (mimetypes.guess_type(target)[0] or "application/octet-stream")
+    with open(target, "rb") as fh:
+        content = fh.read()
+    cache = "no-store" if ext == ".html" else "public, max-age=300"
+    _bytes_response(handler, 200, content, mime, cache_control=cache)
+    return True
+
+
+def _is_ref_used_sync(mongo_db, reference: str, except_order_id: str) -> bool:
+    if not reference:
+        return False
+    return mongo_db.fund_requests.find_one({
+        "$or": [{"utr": reference}, {"transaction_id": reference}],
+        "order_id": {"$ne": except_order_id},
+    }) is not None
+
+
+def _approve_fund_request_sync(
+    mongo_db,
+    order_id: str,
+    *,
+    utr: Optional[str],
+    transaction_id: Optional[str],
+    sender_name: Optional[str],
+    payment_time: Optional[str],
+) -> Tuple[bool, Dict[str, Any]]:
+    sets: Dict[str, Any] = {"status": "PROCESSING"}
+    if transaction_id is not None:
+        sets["transaction_id"] = transaction_id
+    if sender_name is not None:
+        sets["sender_name"] = sender_name
+    if payment_time is not None:
+        sets["payment_time"] = payment_time
+    if utr:
+        sets["utr"] = utr
+    try:
+        req = mongo_db.fund_requests.find_one_and_update(
+            {"order_id": order_id, "status": "PENDING"},
+            {"$set": sets},
+            return_document=ReturnDocument.AFTER,
+        )
+    except DuplicateKeyError:
+        return False, {"status": "REJECTED_DUPLICATE_UTR"}
+    if not req:
+        return False, mongo_db.fund_requests.find_one({"order_id": order_id}) or {}
+
+    uid = int(req["user_id"])
+    amount = int(round(float(req.get("amount_requested", 0))))
+    res = mongo_db.users.update_one({"_id": uid}, {"$inc": {"balance": amount}})
+    if res.matched_count != 1:
+        mongo_db.fund_requests.update_one(
+            {"order_id": order_id, "status": "PROCESSING"},
+            {"$set": {"status": "PAYMENT_ERROR", "resolved_date": datetime.now().isoformat()}},
+        )
+        return False, {"status": "PAYMENT_ERROR"}
+
+    mongo_db.fund_requests.update_one(
+        {"order_id": order_id, "status": "PROCESSING"},
+        {"$set": {"status": "APPROVED", "resolved_date": datetime.now().isoformat()}},
+    )
+    req["status"] = "APPROVED"
+    req["amount_requested"] = amount
+    return True, req
+
+
+def handle_http_request(
+    handler,
+    *,
+    mongo_db,
+    bot_token: str,
+    admin_ids: List[int],
+    bot_username_getter: Optional[Callable[[], str]] = None,
+    payment_settings_getter: Optional[Callable[[], Dict[str, Any]]] = None,
+    pm_getter: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    rzp_module: Any = None,
+    custom_emojis_getter: Optional[Callable[[], Dict[str, Tuple[str, str]]]] = None,
+    custom_emoji_fetcher: Optional[Callable[[List[str]], Dict[str, Any]]] = None,
+) -> bool:
+    """Handle Mini App static and API routes.
+
+    Returns ``True`` if the request was handled, or ``False`` so HealthServer
+    can fall back to its own health/404 handling.
+    """
+    raw_path, _, query_string = handler.path.partition("?")
+    method = handler.command.upper()
+
+    # ── Static Mini App UI ──────────────────────────────────────────────
+    if method in ("GET", "HEAD"):
+        if raw_path in ("/app", "/app/", "/miniapp", "/miniapp/"):
+            return _serve_static(handler, "index.html")
+        if raw_path.startswith("/static/"):
+            return _serve_static(handler, raw_path[len("/static/"):])
+
+    if not raw_path.startswith("/api/"):
+        return False
+
+    rzp = rzp_module or razorpay_checkout
+    params = parse_qs(query_string, keep_blank_values=False)
+
+    def require_auth() -> Optional[Tuple[Dict[str, Any], Dict[str, Any]]]:
+        init_data = handler.headers.get("X-Telegram-Init-Data", "")
+        if not init_data:
+            auth_hdr = handler.headers.get("Authorization", "")
+            if auth_hdr.lower().startswith("tma "):
+                init_data = auth_hdr[4:].strip()
+        auth_user = verify_telegram_init_data(init_data, bot_token)
+        if not auth_user:
+            _json_response(handler, 401, {
+                "ok": False,
+                "error": "Open this Mini App inside Telegram to continue.",
+                "code": "AUTH_REQUIRED",
+            })
+            return None
+        user_doc = _ensure_user_sync(mongo_db, auth_user)
+        if int(user_doc.get("is_banned", 0)) == 1:
+            _json_response(handler, 403, {
+                "ok": False,
+                "error": "Your account has been suspended. Contact support.",
+                "code": "BANNED",
+            })
+            return None
+        return auth_user, user_doc
+
+    def check_maintenance(user_id: int) -> bool:
+        is_maint = str(_get_setting_sync(mongo_db, "maintenance_mode", "0")) == "1"
+        if is_maint and user_id not in admin_ids:
+            _json_response(handler, 503, {
+                "ok": False,
+                "error": "Store is temporarily under maintenance. Please check back shortly.",
+                "code": "MAINTENANCE",
+            })
+            return False
+        return True
+
+    try:
+        # ── Public: Bootstrap ───────────────────────────────────────────
+        if raw_path == "/api/bootstrap" and method in ("GET", "HEAD"):
+            brand = str(_get_setting_sync(mongo_db, "global_brand_name", "") or os.getenv("BRAND_NAME", "Hack Store")).strip()
+            support_user = str(_get_setting_sync(mongo_db, "support_user", "@YourSupportHandle") or "").strip()
+            gw = str(_get_setting_sync(mongo_db, "payment_gateway", "fam") or "fam")
+            if gw not in ("fam", "razorpay"):
+                gw = "fam"
+            setup_url = str(_get_setting_sync(mongo_db, "setup_video_url", "") or "").strip()
+            how_to_vid = str(_get_setting_sync(mongo_db, "how_to_video", "") or "").strip()
+            global_dl = str(_get_setting_sync(mongo_db, "global_channel_link", "") or "").strip()
+            bot_uname = (bot_username_getter() if bot_username_getter else "").lstrip("@")
+
+            users_cnt = int(mongo_db.users.count_documents({}))
+            prods_cnt = int(mongo_db.products.count_documents({"is_active": 1}))
+            avail_keys = int(mongo_db.keys.count_documents({"is_sold": 0}))
+            sold_keys = int(mongo_db.keys.count_documents({"is_sold": 1}))
+
+            custom_emojis_raw = custom_emojis_getter() if custom_emojis_getter else {}
+            custom_emojis_map = {
+                str(k): {"fallback": str(v[0]), "id": str(v[1])}
+                for k, v in (custom_emojis_raw or {}).items()
+                if isinstance(v, (list, tuple)) and len(v) >= 2 and _EMOJI_ID_RE.match(str(v[1]))
+            }
+
+            _json_response(handler, 200, {
+                "ok": True,
+                "brand_name": brand or "Hack Store",
+                "maintenance_mode": str(_get_setting_sync(mongo_db, "maintenance_mode", "0")) == "1",
+                "payment_gateway": gw,
+                "support_user": support_user,
+                "support_url": _support_url(support_user),
+                "global_channel_link": global_dl if _is_http_url(global_dl) else "",
+                "setup_video_url": setup_url if _is_http_url(setup_url) else "",
+                "setup_video_type": str(_get_setting_sync(mongo_db, "setup_video_type", "") or ""),
+                "setup_video_caption": _clean_html_to_text(_get_setting_sync(mongo_db, "setup_video_caption", "")),
+                "how_to_text": _clean_html_to_text(_get_setting_sync(mongo_db, "how_to_text", "")),
+                "how_to_video": how_to_vid if _is_http_url(how_to_vid) else "",
+                "faq_text": _clean_html_to_text(_get_setting_sync(mongo_db, "faq_text", "")),
+                "tos_text": _clean_html_to_text(_get_setting_sync(mongo_db, "tos_text", "")),
+                "bot_username": bot_uname,
+                "custom_emojis": custom_emojis_map,
+                "stats": {
+                    "users": users_cnt,
+                    "products": prods_cnt,
+                    "available_keys": avail_keys,
+                    "sold_keys": sold_keys,
+                },
+            })
+            return True
+
+        # ── Public: Telegram Custom Emoji Proxy (allowlisted & cached) ──
+        if raw_path.startswith("/api/custom-emoji/") and method in ("GET", "HEAD"):
+            eid = raw_path[len("/api/custom-emoji/"):].strip("/")
+            if not _EMOJI_ID_RE.match(eid):
+                _json_response(handler, 400, {"ok": False, "error": "Invalid emoji ID."})
+                return True
+            allowed = _collect_allowed_emoji_ids(
+                mongo_db, custom_emojis_getter() if custom_emojis_getter else None
+            )
+            if eid not in allowed:
+                _json_response(handler, 404, {"ok": False, "error": "Emoji not registered in store."})
+                return True
+            asset = _fetch_custom_emoji_asset(
+                eid, bot_token, sticker_fetcher=custom_emoji_fetcher
+            )
+            if not asset:
+                _json_response(handler, 404, {"ok": False, "error": "Emoji asset unavailable."})
+                return True
+            fmt, raw_bytes, content_type = asset
+            handler.send_response(200)
+            handler.send_header("Content-Type", content_type)
+            handler.send_header("Content-Length", str(len(raw_bytes)))
+            handler.send_header("X-Emoji-Format", fmt)
+            handler.send_header("Cache-Control", "public, max-age=86400, immutable")
+            handler.send_header("X-Content-Type-Options", "nosniff")
+            handler.end_headers()
+            if handler.command != "HEAD":
+                handler.wfile.write(raw_bytes)
+            return True
+
+        # ── Public: Batch Custom Emoji Manifest ─────────────────────────
+        if raw_path == "/api/custom-emojis/manifest" and method == "POST":
+            body = _read_json_body(handler)
+            if body is None:
+                _json_response(handler, 400, {"ok": False, "error": "Invalid JSON body."})
+                return True
+            req_ids = body.get("ids")
+            if not isinstance(req_ids, list):
+                _json_response(handler, 400, {"ok": False, "error": "ids list required."})
+                return True
+            allowed = _collect_allowed_emoji_ids(
+                mongo_db, custom_emojis_getter() if custom_emojis_getter else None
+            )
+            filtered = [str(x).strip() for x in req_ids if str(x).strip() in allowed][:40]
+            formats = _warm_custom_emoji_batch(filtered, bot_token) if custom_emoji_fetcher is None else {
+                eid: res[0]
+                for eid in filtered
+                for res in [(_fetch_custom_emoji_asset(eid, bot_token, sticker_fetcher=custom_emoji_fetcher))]
+                if res
+            }
+            _json_response(handler, 200, {
+                "ok": True,
+                "items": {
+                    eid: {"url": f"/api/custom-emoji/{eid}", "format": fmt}
+                    for eid, fmt in formats.items()
+                },
+            })
+            return True
+
+        # ── Public: Products ────────────────────────────────────────────
+        if raw_path == "/api/products" and method in ("GET", "HEAD"):
+            category = (params.get("category") or ["all"])[0]
+            q = (params.get("q") or [""])[0]
+            items = _serialize_products_sync(mongo_db, category=category, query=q)
+            _json_response(handler, 200, {
+                "ok": True,
+                "category": _normalize_category(category),
+                "items": items,
+            })
+            return True
+
+        # ── Public: Live Stock ──────────────────────────────────────────
+        if raw_path == "/api/stock" and method in ("GET", "HEAD"):
+            items = _serialize_products_sync(mongo_db, category="all", query="")
+            cats: Dict[str, Dict[str, int]] = {
+                c: {"products": 0, "keys": 0} for c in ("root", "nonroot", "ios", "pc")
+            }
+            for item in items:
+                p_type = item["type"]
+                targets = ("root", "nonroot", "ios", "pc") if p_type == "both" else (p_type,)
+                for t in targets:
+                    if t in cats:
+                        cats[t]["products"] += 1
+                        cats[t]["keys"] += item["total_stock"]
+            _json_response(handler, 200, {
+                "ok": True,
+                "categories": cats,
+                "total_products": len(items),
+                "total_keys": sum(i["total_stock"] for i in items),
+                "items": [
+                    {
+                        "id": i["id"],
+                        "name": i["name"],
+                        "type": i["type"],
+                        "type_label": i["type_label"],
+                        "total_stock": i["total_stock"],
+                        "plans": i["plans"],
+                    }
+                    for i in items
+                ],
+            })
+            return True
+
+        # ── Public: Leaderboard ─────────────────────────────────────────
+        if raw_path == "/api/leaderboard" and method in ("GET", "HEAD"):
+            cursor = mongo_db.users.find(
+                {"total_spent": {"$gt": 0}},
+                {"first_name": 1, "total_spent": 1},
+            ).sort("total_spent", DESCENDING).limit(10)
+            leaders = [
+                {
+                    "rank": idx + 1,
+                    "first_name": str(d.get("first_name") or "User")[:48],
+                    "total_spent_paise": int(d.get("total_spent") or 0),
+                }
+                for idx, d in enumerate(cursor)
+            ]
+            _json_response(handler, 200, {"ok": True, "items": leaders})
+            return True
+
+        # ── Authenticated: Me ───────────────────────────────────────────
+        if raw_path == "/api/me" and method in ("GET", "HEAD"):
+            auth = require_auth()
+            if not auth:
+                return True
+            auth_user, user_doc = auth
+            uid = auth_user["id"]
+            is_reseller, discount = _is_active_reseller_sync(mongo_db, uid)
+            keys_count = int(mongo_db.keys.count_documents({"sold_to": uid}))
+            bot_uname = (bot_username_getter() if bot_username_getter else "").lstrip("@")
+            ref_link = f"https://t.me/{bot_uname}?start=ref_{uid}" if bot_uname else ""
+            _json_response(handler, 200, {
+                "ok": True,
+                "user_id": uid,
+                "first_name": str(user_doc.get("first_name") or auth_user.get("first_name") or "User"),
+                "username": str(user_doc.get("username") or auth_user.get("username") or ""),
+                "photo_url": auth_user.get("photo_url") or "",
+                "balance_paise": int(user_doc.get("balance") or 0),
+                "total_spent_paise": int(user_doc.get("total_spent") or 0),
+                "keys_count": keys_count,
+                "total_referrals": int(user_doc.get("total_referrals") or 0),
+                "referral_earnings_paise": int(user_doc.get("referral_earnings") or 0),
+                "referral_link": ref_link,
+                "is_reseller": is_reseller,
+                "reseller_discount": discount,
+                "is_admin": uid in admin_ids,
+                "maintenance_mode": str(_get_setting_sync(mongo_db, "maintenance_mode", "0")) == "1",
+            })
+            return True
+
+        # ── Authenticated: My Keys ──────────────────────────────────────
+        if raw_path == "/api/me/keys" and method in ("GET", "HEAD"):
+            auth = require_auth()
+            if not auth:
+                return True
+            auth_user, _ = auth
+            uid = auth_user["id"]
+            try:
+                offset = max(0, int((params.get("offset") or ["0"])[0]))
+                limit = min(100, max(1, int((params.get("limit") or ["50"])[0])))
+            except ValueError:
+                offset, limit = 0, 50
+            total = int(mongo_db.keys.count_documents({"sold_to": uid}))
+            cursor = (
+                mongo_db.keys.find({"sold_to": uid})
+                .sort("purchase_date", DESCENDING)
+                .skip(offset)
+                .limit(limit)
+            )
+            items = []
+            for k in cursor:
+                plan = mongo_db.plans.find_one({"_id": k.get("plan_id")})
+                prod = mongo_db.products.find_one({"_id": plan["product_id"]}) if plan else None
+                dl_link = str(prod.get("download_link") or "") if prod else ""
+                items.append({
+                    "name": str(prod.get("name") or "Unknown") if prod else "Unknown",
+                    "duration": str(plan.get("duration") or "") if plan else "",
+                    "key_value": str(k.get("key_value") or ""),
+                    "purchase_date": str(k.get("purchase_date") or ""),
+                    "expiry_date": str(k.get("expiry_date") or ""),
+                    "download_link": dl_link if _is_http_url(dl_link) else "",
+                })
+            _json_response(handler, 200, {"ok": True, "items": items, "total": total})
+            return True
+
+        # ── Authenticated: Wallet Instant Purchase ──────────────────────
+        if raw_path == "/api/purchase/wallet" and method == "POST":
+            auth = require_auth()
+            if not auth:
+                return True
+            auth_user, _ = auth
+            uid = auth_user["id"]
+            if not check_maintenance(uid):
+                return True
+            body = _read_json_body(handler)
+            if body is None:
+                _json_response(handler, 400, {"ok": False, "error": "Invalid JSON body."})
+                return True
+            try:
+                plan_id = int(body.get("plan_id"))
+            except (TypeError, ValueError):
+                _json_response(handler, 400, {"ok": False, "error": "Valid plan_id is required."})
+                return True
+
+            plan = mongo_db.plans.find_one({"_id": plan_id})
+            if not plan:
+                _json_response(handler, 404, {"ok": False, "error": "Plan not found."})
+                return True
+
+            avail = int(mongo_db.keys.count_documents({"plan_id": plan_id, "is_sold": 0}))
+            if avail <= 0:
+                _json_response(handler, 409, {"ok": False, "error": "This plan is currently out of stock."})
+                return True
+
+            base_price = int(plan.get("price") or 0)
+            is_reseller, discount = _is_active_reseller_sync(mongo_db, uid)
+            final_price = int(round(base_price * (1.0 - (discount / 100.0)))) if is_reseller else base_price
+            final_price = max(0, final_price)
+
+            debited = mongo_db.users.find_one_and_update(
+                {"_id": uid, "balance": {"$gte": final_price}},
+                {"$inc": {"balance": -final_price}},
+                return_document=ReturnDocument.AFTER,
+            )
+            if not debited:
+                _json_response(handler, 400, {"ok": False, "error": "Insufficient wallet balance."})
+                return True
+
+            ok, msg, info = _claim_and_deliver_key_sync(mongo_db, uid, plan_id, final_price)
+            if not ok:
+                # Refund atomically if stock vanished between check and claim.
+                mongo_db.users.update_one({"_id": uid}, {"$inc": {"balance": final_price}})
+                _json_response(handler, 409, {"ok": False, "error": f"{msg} Your wallet was refunded."})
+                return True
+
+            updated_user = mongo_db.users.find_one_and_update(
+                {"_id": uid},
+                {"$inc": {"total_spent": final_price}},
+                return_document=ReturnDocument.AFTER,
+            ) or debited
+
+            _json_response(handler, 200, {
+                "ok": True,
+                "key": info["key"],
+                "product": info["product"],
+                "duration": info["duration"],
+                "expiry": info["expiry"],
+                "download_link": info["download_link"],
+                "amount_paise": final_price,
+                "balance_paise": int(updated_user.get("balance") or 0),
+            })
+            return True
+
+        # ── Authenticated: Create Payment QR ────────────────────────────
+        if raw_path == "/api/payment/create" and method == "POST":
+            auth = require_auth()
+            if not auth:
+                return True
+            auth_user, _ = auth
+            uid = auth_user["id"]
+            if not check_maintenance(uid):
+                return True
+            body = _read_json_body(handler)
+            if body is None:
+                _json_response(handler, 400, {"ok": False, "error": "Invalid JSON body."})
+                return True
+
+            order_type = str(body.get("order_type") or "PRODUCT").upper()
+            if order_type not in ("PRODUCT", "FUND"):
+                _json_response(handler, 400, {"ok": False, "error": "Invalid order_type."})
+                return True
+
+            plan_id: Optional[int] = None
+            amount_paise = 0
+            label = "Wallet top-up"
+
+            if order_type == "PRODUCT":
+                try:
+                    plan_id = int(body.get("plan_id"))
+                except (TypeError, ValueError):
+                    _json_response(handler, 400, {"ok": False, "error": "Valid plan_id is required."})
+                    return True
+                plan = mongo_db.plans.find_one({"_id": plan_id})
+                if not plan:
+                    _json_response(handler, 404, {"ok": False, "error": "Plan not found."})
+                    return True
+                if int(mongo_db.keys.count_documents({"plan_id": plan_id, "is_sold": 0})) <= 0:
+                    _json_response(handler, 409, {"ok": False, "error": "This plan is currently out of stock."})
+                    return True
+                base_price = int(plan.get("price") or 0)
+                is_reseller, discount = _is_active_reseller_sync(mongo_db, uid)
+                amount_paise = int(round(base_price * (1.0 - (discount / 100.0)))) if is_reseller else base_price
+                prod = mongo_db.products.find_one({"_id": plan.get("product_id")})
+                label = f"{prod.get('name', 'Panel') if prod else 'Panel'} ({plan.get('duration', '')})"
+            else:
+                try:
+                    amount_rupees = float(body.get("amount_rupees"))
+                except (TypeError, ValueError):
+                    _json_response(handler, 400, {"ok": False, "error": "Enter a valid amount."})
+                    return True
+                amount_paise = int(round(amount_rupees * 100))
+                if amount_paise < DEFAULT_MIN_TOPUP_PAISE or amount_paise > DEFAULT_MAX_TOPUP_PAISE:
+                    _json_response(handler, 400, {
+                        "ok": False,
+                        "error": f"Amount must be between Rs. {DEFAULT_MIN_TOPUP_PAISE // 100} and Rs. {DEFAULT_MAX_TOPUP_PAISE // 100}.",
+                    })
+                    return True
+
+            if amount_paise < 100:
+                _json_response(handler, 400, {"ok": False, "error": "Minimum payable amount is Rs. 1."})
+                return True
+
+            settings = payment_settings_getter() if payment_settings_getter else {}
+            gateway = settings.get("payment_gateway") or _get_setting_sync(mongo_db, "payment_gateway", "fam")
+            if gateway not in ("fam", "razorpay"):
+                gateway = "fam"
+
+            if gateway == "razorpay":
+                if settings.get("razorpay_credentials_error") or not settings.get("razorpay_key_id") or not settings.get("razorpay_key_secret"):
+                    _json_response(handler, 503, {"ok": False, "error": "Razorpay is not configured right now. Contact admin."})
+                    return True
+                try:
+                    qr = rzp.create_qr_code(
+                        amount_paise,
+                        settings["razorpay_key_id"],
+                        settings["razorpay_key_secret"],
+                        settings.get("payee_name") or "Hack Store",
+                        f"{label} for user {uid}",
+                    )
+                except Exception as exc:
+                    logger.warning("Mini App Razorpay QR creation failed (%s).", type(exc).__name__)
+                    _json_response(handler, 502, {"ok": False, "error": "Could not create Razorpay QR. Please try again."})
+                    return True
+
+                order_id = qr["id"]
+                req_id = _next_seq_sync(mongo_db, "fund_requests")
+                mongo_db.fund_requests.insert_one({
+                    "_id": req_id,
+                    "user_id": uid,
+                    "order_id": order_id,
+                    "plan_id": plan_id,
+                    "order_type": order_type,
+                    "payment_gateway": "razorpay",
+                    "amount_requested": amount_paise,
+                    "sender_name": None,
+                    "payment_time": None,
+                    "status": "PENDING",
+                    "request_date": datetime.now().isoformat(),
+                    "resolved_date": None,
+                })
+                expires_at = datetime.fromtimestamp(int(qr["close_by"]), tz=timezone.utc).isoformat()
+                _json_response(handler, 200, {
+                    "ok": True,
+                    "order_id": order_id,
+                    "gateway": "razorpay",
+                    "order_type": order_type,
+                    "amount_paise": amount_paise,
+                    "label": label,
+                    "qr_image_b64": base64.b64encode(qr["image"]).decode("ascii"),
+                    "upi_uri": "",
+                    "payee_name": settings.get("payee_name") or "Hack Store",
+                    "expires_at": expires_at,
+                })
+                return True
+
+            # FamPay / PaymentManager SDK
+            pm = pm_getter(settings) if pm_getter else None
+            if not pm:
+                _json_response(handler, 503, {"ok": False, "error": "UPI payment gateway is not configured. Contact admin."})
+                return True
+            try:
+                order = pm.create(user_id=uid, amount=amount_paise / 100)
+            except Exception as exc:
+                logger.warning("Mini App FamPay QR creation failed (%s).", type(exc).__name__)
+                _json_response(handler, 502, {"ok": False, "error": "Could not create UPI QR. Please try again."})
+                return True
+
+            req_id = _next_seq_sync(mongo_db, "fund_requests")
+            mongo_db.fund_requests.insert_one({
+                "_id": req_id,
+                "user_id": uid,
+                "order_id": order.id,
+                "plan_id": plan_id,
+                "order_type": order_type,
+                "payment_gateway": "fam",
+                "amount_requested": amount_paise,
+                "sender_name": None,
+                "payment_time": None,
+                "status": "PENDING",
+                "request_date": datetime.now().isoformat(),
+                "resolved_date": None,
+            })
+            _json_response(handler, 200, {
+                "ok": True,
+                "order_id": order.id,
+                "gateway": "fam",
+                "order_type": order_type,
+                "amount_paise": amount_paise,
+                "label": label,
+                "qr_image_b64": base64.b64encode(order.qr_image).decode("ascii"),
+                "upi_uri": order.upi_uri,
+                "payee_name": order.payee_name,
+                "purpose": order.purpose,
+                "expires_at": order.expires_at.isoformat(),
+            })
+            return True
+
+        # ── Authenticated: Verify Payment QR ────────────────────────────
+        if raw_path == "/api/payment/verify" and method == "POST":
+            auth = require_auth()
+            if not auth:
+                return True
+            auth_user, _ = auth
+            uid = auth_user["id"]
+            body = _read_json_body(handler)
+            if body is None:
+                _json_response(handler, 400, {"ok": False, "error": "Invalid JSON body."})
+                return True
+            order_id = str(body.get("order_id") or "").strip()
+            if not order_id:
+                _json_response(handler, 400, {"ok": False, "error": "order_id is required."})
+                return True
+
+            req = mongo_db.fund_requests.find_one({"order_id": order_id})
+            if not req or int(req.get("user_id", -1)) != uid:
+                _json_response(handler, 404, {"ok": False, "error": "Order not found."})
+                return True
+
+            current_status = str(req.get("status") or "PENDING")
+            if current_status in ("APPROVED", "PAID", "PAID_NO_STOCK", "REJECTED_DUPLICATE_UTR"):
+                _json_response(handler, 200, {
+                    "ok": True,
+                    "verified": current_status in ("APPROVED", "PAID", "PAID_NO_STOCK"),
+                    "status": current_status,
+                    "message": "This payment was already processed.",
+                    "delivered_key": str(req.get("delivered_key") or ""),
+                })
+                return True
+            if current_status in ("EXPIRED", "CANCELLED"):
+                _json_response(handler, 200, {
+                    "ok": True,
+                    "verified": False,
+                    "status": current_status,
+                    "message": "This QR has expired. Generate a new QR to pay.",
+                })
+                return True
+            if current_status == "PROCESSING":
+                _json_response(handler, 200, {
+                    "ok": True,
+                    "verified": False,
+                    "status": "PROCESSING",
+                    "message": "Payment is currently being verified. Please wait a moment.",
+                })
+                return True
+
+            gateway = req.get("payment_gateway", "fam")
+            settings = payment_settings_getter() if payment_settings_getter else {}
+            result: Optional[Dict[str, Any]] = None
+            if gateway == "razorpay":
+                if settings.get("razorpay_credentials_error") or not settings.get("razorpay_key_id") or not settings.get("razorpay_key_secret"):
+                    _json_response(handler, 503, {"ok": False, "error": "Razorpay credentials are unavailable."})
+                    return True
+                try:
+                    result = rzp.verify_qr_payment(
+                        order_id,
+                        int(req.get("amount_requested", 0)),
+                        settings["razorpay_key_id"],
+                        settings["razorpay_key_secret"],
+                    )
+                except Exception as exc:
+                    logger.warning("Mini App Razorpay verify failed (%s).", type(exc).__name__)
+                    _json_response(handler, 502, {"ok": False, "error": "Could not reach Razorpay. Try again."})
+                    return True
+            else:
+                pm = pm_getter(settings) if pm_getter else None
+                if not pm:
+                    _json_response(handler, 503, {"ok": False, "error": "Payment verifier unavailable."})
+                    return True
+                try:
+                    result = pm.verify(order_id)
+                except Exception as exc:
+                    logger.warning("Mini App FamPay verify failed (%s).", type(exc).__name__)
+                    _json_response(handler, 502, {"ok": False, "error": "Verification failed temporarily. Try again."})
+                    return True
+
+            if not result or not (result.get("verified") and result.get("status") == "verified"):
+                _json_response(handler, 200, {
+                    "ok": True,
+                    "verified": False,
+                    "status": str((result or {}).get("status") or "pending"),
+                    "message": str((result or {}).get("message") or "Payment not detected yet. Wait 10-20s after paying and tap Verify again."),
+                })
+                return True
+
+            utr = str(result.get("utr") or "N/A")
+            txn_id = str(result.get("transaction_id") or utr)
+            sender_name = str(result.get("sender_name") or "Unknown")
+            payment_time = str(result.get("payment_time_ist") or "")
+
+            refs = {r for r in (utr, txn_id) if r and r != "N/A"}
+            if any(_is_ref_used_sync(mongo_db, r, order_id) for r in refs):
+                mongo_db.fund_requests.update_one(
+                    {"order_id": order_id},
+                    {"$set": {
+                        "status": "REJECTED_DUPLICATE_UTR",
+                        "sender_name": sender_name,
+                        "payment_time": payment_time,
+                        "resolved_date": datetime.now().isoformat(),
+                    }},
+                )
+                _json_response(handler, 409, {
+                    "ok": False,
+                    "verified": False,
+                    "status": "REJECTED_DUPLICATE_UTR",
+                    "error": "This payment reference (UTR) was already used for another order.",
+                })
+                return True
+
+            order_type = str(req.get("order_type") or ("FUND" if req.get("plan_id") is None else "PRODUCT"))
+            if order_type == "FUND":
+                funded, fund_req = _approve_fund_request_sync(
+                    mongo_db, order_id,
+                    utr=utr if utr != "N/A" else None,
+                    transaction_id=txn_id if txn_id != "N/A" else None,
+                    sender_name=sender_name,
+                    payment_time=payment_time,
+                )
+                if not funded:
+                    _json_response(handler, 200, {
+                        "ok": True,
+                        "verified": False,
+                        "status": str(fund_req.get("status") or "ALREADY_PROCESSED"),
+                        "message": "This payment was already processed.",
+                    })
+                    return True
+                updated_user = mongo_db.users.find_one({"_id": uid}) or {}
+                _json_response(handler, 200, {
+                    "ok": True,
+                    "verified": True,
+                    "status": "APPROVED",
+                    "order_type": "FUND",
+                    "amount_paise": int(fund_req.get("amount_requested") or 0),
+                    "balance_paise": int(updated_user.get("balance") or 0),
+                    "message": "Wallet topped up successfully!",
+                })
+                return True
+
+            # PRODUCT order fulfillment (atomic PENDING -> PROCESSING claim)
+            sets: Dict[str, Any] = {
+                "status": "PROCESSING",
+                "sender_name": sender_name,
+                "payment_time": payment_time,
+                "transaction_id": txn_id if txn_id != "N/A" else None,
+            }
+            if utr != "N/A":
+                sets["utr"] = utr
+            sets = {k: v for k, v in sets.items() if v is not None}
+            try:
+                claimed = mongo_db.fund_requests.find_one_and_update(
+                    {"order_id": order_id, "status": "PENDING"},
+                    {"$set": sets},
+                    return_document=ReturnDocument.AFTER,
+                )
+            except DuplicateKeyError:
+                _json_response(handler, 409, {
+                    "ok": False,
+                    "verified": False,
+                    "status": "REJECTED_DUPLICATE_UTR",
+                    "error": "Duplicate payment reference detected.",
+                })
+                return True
+            if not claimed:
+                _json_response(handler, 200, {
+                    "ok": True,
+                    "verified": False,
+                    "status": "ALREADY_PROCESSING",
+                    "message": "This payment is already being fulfilled.",
+                })
+                return True
+
+            amount_paise = int(claimed.get("amount_requested") or 0)
+            ok, msg, info = _claim_and_deliver_key_sync(mongo_db, uid, int(claimed["plan_id"]), amount_paise)
+            if not ok:
+                mongo_db.fund_requests.update_one(
+                    {"order_id": order_id},
+                    {"$set": {"status": "PAID_NO_STOCK", "resolved_date": datetime.now().isoformat()}},
+                )
+                _json_response(handler, 200, {
+                    "ok": True,
+                    "verified": True,
+                    "status": "PAID_NO_STOCK",
+                    "order_type": "PRODUCT",
+                    "message": "Payment verified, but stock ran out! Contact support with your Order ID.",
+                    "order_id": order_id,
+                })
+                return True
+
+            mongo_db.fund_requests.update_one(
+                {"order_id": order_id},
+                {"$set": {
+                    "status": "PAID",
+                    "delivered_key": info["key"],
+                    "resolved_date": datetime.now().isoformat(),
+                }},
+            )
+            mongo_db.users.update_one({"_id": uid}, {"$inc": {"total_spent": amount_paise}})
+            _json_response(handler, 200, {
+                "ok": True,
+                "verified": True,
+                "status": "PAID",
+                "order_type": "PRODUCT",
+                "key": info["key"],
+                "product": info["product"],
+                "duration": info["duration"],
+                "expiry": info["expiry"],
+                "download_link": info["download_link"],
+                "amount_paise": amount_paise,
+                "message": "Payment verified & key delivered!",
+            })
+            return True
+
+        # ── Authenticated: Redeem Promo ─────────────────────────────────
+        if raw_path == "/api/promo/redeem" and method == "POST":
+            auth = require_auth()
+            if not auth:
+                return True
+            auth_user, _ = auth
+            uid = auth_user["id"]
+            if not check_maintenance(uid):
+                return True
+            body = _read_json_body(handler)
+            if body is None:
+                _json_response(handler, 400, {"ok": False, "error": "Invalid JSON body."})
+                return True
+            code = str(body.get("code") or "").strip().upper()
+            if not code or len(code) > 64:
+                _json_response(handler, 400, {"ok": False, "error": "Enter a valid promo code."})
+                return True
+
+            promo = mongo_db.promo_codes.find_one({"_id": code})
+            if not promo:
+                _json_response(handler, 404, {"ok": False, "error": "Invalid promo code."})
+                return True
+            if int(promo.get("current_uses", 0)) >= int(promo.get("max_uses", 0)):
+                _json_response(handler, 400, {"ok": False, "error": "Promo code usage limit reached."})
+                return True
+            if mongo_db.redeemed_promos.find_one({"user_id": uid, "code": code}):
+                _json_response(handler, 400, {"ok": False, "error": "You already redeemed this promo code."})
+                return True
+
+            try:
+                mongo_db.redeemed_promos.insert_one({
+                    "user_id": uid, "code": code, "redeemed_at": datetime.now().isoformat(),
+                })
+            except DuplicateKeyError:
+                _json_response(handler, 400, {"ok": False, "error": "You already redeemed this promo code."})
+                return True
+
+            inc_res = mongo_db.promo_codes.update_one(
+                {"_id": code, "current_uses": {"$lt": int(promo.get("max_uses", 0))}},
+                {"$inc": {"current_uses": 1}},
+            )
+            if inc_res.modified_count != 1:
+                mongo_db.redeemed_promos.delete_one({"user_id": uid, "code": code})
+                _json_response(handler, 400, {"ok": False, "error": "Promo code usage limit reached."})
+                return True
+
+            reward = int(promo.get("reward_paise") or 0)
+            updated = mongo_db.users.find_one_and_update(
+                {"_id": uid},
+                {"$inc": {"balance": reward}},
+                return_document=ReturnDocument.AFTER,
+            ) or {}
+            _json_response(handler, 200, {
+                "ok": True,
+                "reward_paise": reward,
+                "balance_paise": int(updated.get("balance") or 0),
+                "message": f"Promo redeemed! Rs. {reward / 100:.2f} added to wallet.",
+            })
+            return True
+
+        # ── Authenticated: Open Support Ticket ──────────────────────────
+        if raw_path == "/api/ticket" and method == "POST":
+            auth = require_auth()
+            if not auth:
+                return True
+            auth_user, _ = auth
+            uid = auth_user["id"]
+            body = _read_json_body(handler)
+            if body is None:
+                _json_response(handler, 400, {"ok": False, "error": "Invalid JSON body."})
+                return True
+            message = str(body.get("message") or "").strip()
+            if len(message) < 5 or len(message) > 1500:
+                _json_response(handler, 400, {"ok": False, "error": "Message must be between 5 and 1500 characters."})
+                return True
+            tid = _next_seq_sync(mongo_db, "tickets")
+            mongo_db.tickets.insert_one({
+                "_id": tid,
+                "user_id": uid,
+                "message": message,
+                "reply": None,
+                "status": "OPEN",
+                "created_at": datetime.now().isoformat(),
+                "resolved_at": None,
+            })
+            _json_response(handler, 200, {
+                "ok": True,
+                "ticket_id": tid,
+                "message": f"Ticket #{tid} opened! Admin will reply soon via Telegram.",
+            })
+            return True
+
+        _json_response(handler, 404, {"ok": False, "error": "API endpoint not found."})
+        return True
+    except Exception as exc:
+        logger.exception("Mini App API error on %s: %s", raw_path, exc)
+        _json_response(handler, 500, {"ok": False, "error": "Internal server error."})
+        return True

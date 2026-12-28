@@ -44,7 +44,10 @@ from telegram import (
     InputMediaVideo,
     InputTextMessageContent,
     LinkPreviewOptions,
+    MenuButtonWebApp,
+    WebAppInfo,
 )
+import mini_app_api
 from telegram.constants import ParseMode, ChatAction
 from telegram.error import BadRequest, Conflict, NetworkError, RetryAfter, TelegramError
 from telegram.request import HTTPXRequest
@@ -229,18 +232,137 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 RUNTIME_STATE = {"polling": "starting"}
 
 
+def _webapp_url() -> str:
+    """Return the HTTPS URL for the Telegram Mini App, or empty string if unset."""
+    raw = (
+        os.environ.get("WEBAPP_URL")
+        or os.environ.get("MINI_APP_URL")
+        or os.environ.get("RENDER_EXTERNAL_URL")
+        or ""
+    ).strip().rstrip("/")
+    if not raw or not raw.lower().startswith("https://"):
+        return ""
+    low = raw.lower()
+    if low.endswith("/app") or low.endswith("/miniapp"):
+        return raw
+    return f"{raw}/app"
+
+
+def _payment_settings_sync_for_api() -> dict:
+    """Sync equivalent of _payment_settings() for HealthServer worker threads."""
+    def _s(key, default=""):
+        doc = db.db.settings.find_one({"_id": key})
+        return doc["value"] if doc and doc.get("value") is not None else default
+
+    upi = _s("upi_id", "")
+    payee = _s("global_brand_name", "")
+    mailbox = _s("payment_imap_mailbox", "")
+    account = _s("payment_gmail", None)
+    razorpay_account = _s("razorpay_credentials", None)
+    gateway = _s("payment_gateway", "fam")
+    error = ""
+    if account is None:
+        username = os.getenv("IMAP_USERNAME", "").strip()
+        password = re.sub(r"\s+", "", os.getenv("IMAP_APP_PASSWORD", ""))
+    else:
+        username = account.get("username", "") if isinstance(account, dict) else ""
+        try:
+            password = _payment_cipher().decrypt(account["password_enc"].encode()).decode()
+        except (InvalidToken, KeyError, TypeError, AttributeError, ValueError):
+            password = ""
+            error = "Saved Gmail credentials could not be opened."
+    razorpay_key_id = ""
+    razorpay_key_secret = ""
+    razorpay_error = ""
+    if isinstance(razorpay_account, dict):
+        stored_key_id = razorpay_account.get("key_id")
+        if isinstance(stored_key_id, str):
+            razorpay_key_id = stored_key_id
+        else:
+            razorpay_error = "Saved Razorpay credentials are incomplete."
+        try:
+            razorpay_key_secret = _payment_cipher().decrypt(
+                razorpay_account["key_secret_enc"].encode()
+            ).decode()
+        except (InvalidToken, KeyError, TypeError, AttributeError, ValueError):
+            razorpay_key_id = ""
+            razorpay_error = "Saved Razorpay credentials could not be opened."
+    if gateway not in ("fam", "razorpay"):
+        gateway = "fam"
+    return {
+        "upi_id": upi or os.getenv("DEFAULT_UPI_ID", "").strip(),
+        "payee_name": payee or os.getenv("DEFAULT_PAYEE_NAME", "").strip() or "Hack Store",
+        "payment_gateway": gateway,
+        "imap_username": username,
+        "imap_app_password": password,
+        "imap_mailbox": mailbox or os.getenv("IMAP_MAILBOX", "INBOX").strip() or "INBOX",
+        "credentials_error": error,
+        "razorpay_key_id": razorpay_key_id,
+        "razorpay_key_secret": razorpay_key_secret,
+        "razorpay_credentials_error": razorpay_error,
+    }
+
+
+def _get_pm_sync_for_api(settings: dict):
+    """Sync PaymentManager factory for Mini App API worker threads."""
+    global _pm_singleton, _pm_config_key
+    if not _PM_AVAILABLE or settings.get("credentials_error"):
+        return None
+    try:
+        cfg = AppConfig.from_env(
+            default_upi_id=settings["upi_id"],
+            default_payee_name=settings["payee_name"],
+            imap_username=settings["imap_username"],
+            imap_app_password=settings["imap_app_password"],
+            imap_mailbox=settings["imap_mailbox"],
+        )
+        if _pm_singleton is not None and cfg == _pm_config_key:
+            return _pm_singleton
+        manager = PaymentManager(config=cfg)
+        if _pm_singleton is not None and (
+            cfg.mongodb_uri == _pm_config_key.mongodb_uri
+            and cfg.db_name == _pm_config_key.db_name
+        ):
+            manager._repository = _pm_singleton._repository
+        _pm_singleton, _pm_config_key = manager, cfg
+        return _pm_singleton
+    except Exception as exc:
+        logger.warning("Mini App PaymentManager init failed (%s).", type(exc).__name__)
+        return None
+
+
 class HealthServer:
-    """Render liveness endpoint, independent of the Telegram polling loop."""
+    """Render liveness endpoint + Telegram Mini App server."""
 
     def __init__(self, port):
         class Handler(BaseHTTPRequestHandler):
             def setup(self):
                 super().setup()
-                self.connection.settimeout(5)
+                self.connection.settimeout(15)
+
+            def _handle_mini_app(self) -> bool:
+                try:
+                    return mini_app_api.handle_http_request(
+                        self,
+                        mongo_db=db.db,
+                        bot_token=BOT_TOKEN,
+                        admin_ids=ADMIN_IDS,
+                        bot_username_getter=lambda: _CACHED_BOT_USERNAME or "",
+                        payment_settings_getter=_payment_settings_sync_for_api,
+                        pm_getter=_get_pm_sync_for_api,
+                        rzp_module=razorpay_checkout,
+                        custom_emojis_getter=lambda: EMOJIS,
+                    )
+                except Exception as exc:
+                    logger.warning("Mini App request error: %s", type(exc).__name__)
+                    self.send_error(500)
+                    return True
 
             def do_GET(self):
                 path = self.path.partition("?")[0]
                 if path not in ("/", "/healthz", "/readyz"):
+                    if self._handle_mini_app():
+                        return
                     self.send_error(404)
                     return
                 state = RUNTIME_STATE["polling"]
@@ -255,6 +377,11 @@ class HealthServer:
                 self.end_headers()
                 if self.command != "HEAD":
                     self.wfile.write(body)
+
+            def do_POST(self):
+                if self._handle_mini_app():
+                    return
+                self.send_error(404)
 
             do_HEAD = do_GET
 
@@ -1139,6 +1266,19 @@ DEFAULT_SETTINGS = {
 
 async def post_init(application: Application):
     await db.seed_default_settings(DEFAULT_SETTINGS)
+    try:
+        await _get_bot_username(application.bot)
+    except Exception:
+        pass
+    webapp_url = _webapp_url()
+    if webapp_url:
+        try:
+            await application.bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(text="Store", web_app=WebAppInfo(url=webapp_url))
+            )
+            logger.info("Configured Telegram Mini App menu button: %s", webapp_url)
+        except Exception as exc:
+            logger.warning("Could not set Mini App menu button: %s", exc)
 
 # ==============================================================================
 # 4. PRESET PRODUCT DESCRIPTIONS
@@ -1523,7 +1663,7 @@ def _get_keypad_kb(current_val: str):
 
 
 def main_menu_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
+    rows = [
         [InlineKeyboardButton("Shop Now", callback_data="user_buy_hack", icon_custom_emoji_id=EMOJIS["cart"][1], style="primary")],
         [InlineKeyboardButton("My Profile", callback_data="user_profile", icon_custom_emoji_id=EMOJIS["user"][1], style="primary"),
          InlineKeyboardButton("Add Balance", callback_data="user_add_funds", icon_custom_emoji_id=EMOJIS["money"][1], style="primary")],
@@ -1533,7 +1673,18 @@ def main_menu_kb() -> InlineKeyboardMarkup:
          InlineKeyboardButton("Support", callback_data="user_contact", icon_custom_emoji_id=EMOJIS["contact"][1], style="success")],
         [InlineKeyboardButton("Referral", callback_data="user_referral", icon_custom_emoji_id=EMOJIS["gift"][1], style="danger"),
          InlineKeyboardButton("Downloads", callback_data="user_downloads", icon_custom_emoji_id=EMOJIS["disk"][1], style="danger")],
-    ])
+    ]
+    webapp_url = _webapp_url()
+    if webapp_url:
+        rows.append([
+            InlineKeyboardButton(
+                "Open Mini App",
+                web_app=WebAppInfo(url=webapp_url),
+                icon_custom_emoji_id=EMOJIS["rocket"][1],
+                style="success",
+            )
+        ])
+    return InlineKeyboardMarkup(rows)
 
 
 def back_kb(callback_data: str) -> InlineKeyboardMarkup:

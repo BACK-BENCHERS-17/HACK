@@ -1,53 +1,129 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Hack Store</title>
-    <script src="https://telegram.org/js/telegram-web-app.js"></script>
-    <link rel="stylesheet" href="/static/style.css">
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#0b0b1a" />
+  <title>Hack Store</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Russo+One&display=swap" rel="stylesheet" />
+  <script src="https://telegram.org/js/telegram-web-app.js?64"></script>
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/lottie-web/5.12.2/lottie_light.min.js"></script>
+  <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-    <div id="app">
-        <!-- Navigation Bar -->
-        <nav class="navbar">
-            <div class="nav-item active" data-tab="home">
-                <i class="fas fa-home"></i>
-                <span>Home</span>
-            </div>
-            <div class="nav-item" data-tab="store">
-                <i class="fas fa-shopping-cart"></i>
-                <span>Store</span>
-            </div>
-            <div class="nav-item" data-tab="profile">
-                <i class="fas fa-user"></i>
-                <span>Profile</span>
-            </div>
-        </nav>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="mesh-grid"></div>
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+  </div>
 
-        <!-- Main Content Area -->
-        <main id="main-content">
-            <!-- Dynamic content injected here -->
-        </main>
-
-        <!-- Modals -->
-        <div id="modal-container" class="hidden">
-            <div class="modal-content">
-                <div class="modal-header">
-                    <h3 id="modal-title">Details</h3>
-                    <button class="close-modal"><i class="fas fa-times"></i></button>
-                </div>
-                <div id="modal-body"></div>
-            </div>
+  <div id="app" class="app-shell">
+    <!-- Floating Glass Top Header -->
+    <header class="topbar">
+      <button class="brand-group" data-action="go-home" type="button" aria-label="Go to Home">
+        <div class="brand-mark">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />
+          </svg>
         </div>
-
-        <!-- Global Loader -->
-        <div id="loader" class="hidden">
-            <div class="spinner"></div>
+        <div class="brand-meta">
+          <div id="brand-name" class="brand-name">Hack Store</div>
+          <div id="store-status-pill" class="status-pill status-online">
+            <span class="pulse-dot"></span>
+            <span id="store-status-text">LIVE 24/7</span>
+          </div>
         </div>
+      </button>
+
+      <button class="wallet-chip" id="header-wallet-btn" data-action="go-wallet" type="button" aria-label="Open Wallet">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12V7a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-3" />
+          <path d="M16 12h5v4h-5a2 2 0 0 1 0-4z" />
+        </svg>
+        <span id="header-balance">₹0</span>
+      </button>
+    </header>
+
+    <!-- Maintenance Banner -->
+    <div id="maintenance-banner" class="alert-banner hidden" role="status">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      <span>Store is temporarily under maintenance. Purchases are paused.</span>
     </div>
 
-    <script src="/static/script.js"></script>
+    <!-- Offline Banner -->
+    <div id="offline-banner" class="alert-banner hidden" role="status">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="1" y1="1" x2="23" y2="23"/><path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55"/><path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39"/><path d="M10.71 5.05A16 16 0 0 1 22.58 9"/><path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+      <span>You appear to be offline. Showing last loaded store data.</span>
+    </div>
+
+    <!-- Preview Banner (shown when opened outside Telegram) -->
+    <div id="browser-banner" class="info-banner hidden">
+      <span>Preview mode — open in Telegram for wallet &amp; QR checkout.</span>
+      <a id="open-bot-link" class="mini-pill-link hidden" target="_blank" rel="noopener">Open Bot</a>
+    </div>
+
+    <!-- Main Scroll Area -->
+    <main id="view-container" class="view-container">
+      <div class="skeleton-stack" aria-busy="true" aria-label="Loading store">
+        <div class="skeleton hero-skel"></div>
+        <div class="skel-grid">
+          <div class="skeleton cat-skel"></div>
+          <div class="skeleton cat-skel"></div>
+          <div class="skeleton cat-skel"></div>
+          <div class="skeleton cat-skel"></div>
+        </div>
+        <div class="skeleton card-skel"></div>
+        <div class="skeleton card-skel"></div>
+      </div>
+    </main>
+
+    <!-- Floating Liquid-Glass Bottom Navigation Dock -->
+    <nav class="bottom-nav" aria-label="Primary navigation">
+      <button class="nav-btn active" data-tab="home" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
+        <span>Home</span>
+      </button>
+      <button class="nav-btn" data-tab="store" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="21" r="1"/><circle cx="20" cy="21" r="1"/><path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"/></svg>
+        <span>Store</span>
+      </button>
+      <button class="nav-btn" data-tab="keys" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+        <span>Keys</span>
+      </button>
+      <button class="nav-btn" data-tab="wallet" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
+        <span>Wallet</span>
+      </button>
+      <button class="nav-btn" data-tab="profile" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+        <span>Profile</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Slide-Up Glass Sheet / Modal -->
+  <div id="sheet-backdrop" class="sheet-backdrop hidden" aria-hidden="true">
+    <div id="sheet-panel" class="sheet-panel" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h2 id="sheet-title" class="sheet-title">Details</h2>
+        <button id="sheet-close-btn" class="icon-close-btn" type="button" aria-label="Close modal">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div id="sheet-body" class="sheet-body"></div>
+      <div id="sheet-footer" class="sheet-footer hidden"></div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/static/script.js"></script>
 </body>
 </html>
