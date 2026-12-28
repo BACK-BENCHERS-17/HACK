@@ -192,7 +192,9 @@ class RazorpayBotFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent["chat_id"], 42)
         self.assertIsInstance(sent["photo"], BytesIO)
         self.assertEqual(sent["photo"].getvalue(), b"png-image")
-        self.assertIn("SCAN", sent["caption"])
+        self.assertIsNone(sent.get("caption"))
+        btn_texts = [b.text for row in sent["reply_markup"].inline_keyboard for b in row]
+        self.assertTrue(any("₹25" in t for t in btn_texts))
         context.job_queue.run_once.assert_called_once()
 
     async def test_only_selected_gateway_is_returned(self):
