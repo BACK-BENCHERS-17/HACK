@@ -726,10 +726,6 @@
     const spotlight = pool.slice(0, 5);
     const listItems = pool.slice(0, 6);
 
-    const startMediaHtml = (b.start_media_url && b.start_media_type !== "link")
-      ? `<div class="anim-item" style="--i:0;margin-bottom:12px;border-radius:16px;overflow:hidden;border:1px solid var(--sep);background:#0f141d;">${renderMediaEl(b.start_media_url, b.start_media_type, "sheet-media", { controls: isVideoType(b.start_media_url, b.start_media_type), alt: b.brand_name || "Store Banner", eager: true })}</div>`
-      : "";
-
     return `
       <div class="search-box">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
@@ -737,8 +733,6 @@
       </div>
 
       ${categoryPillsHtml("all", true)}
-
-      ${startMediaHtml}
 
       ${spotlight.length ? `
         <div class="section-head" style="margin-top:4px;">
