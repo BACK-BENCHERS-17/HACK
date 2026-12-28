@@ -1430,10 +1430,8 @@ async def _send_razorpay_qr(context, *, user_id, amount_paise, plan_id, order_ty
     qr_photo.name = f"{order_id}.png"
     if order_type == "FUND":
         caption = (
-            f"<blockquote><b>{ce('money')} ADD FUNDS — ₹{amount:.2f}</b></blockquote>\n\n"
-            "Scan this Razorpay QR to add money to your wallet.\n"
-            f"<i>{ce('warning')} QR expires in 15 minutes.</i>\n"
-            f"<code>QR ID: {html.escape(order_id)}</code>"
+            f"<b>SCAN &amp; PAY ₹{amount:.2f}</b> · <i>15 min</i>\n"
+            f"<code>{html.escape(order_id)}</code>"
         )
         cancel_callback = "user_main"
         buttons = [
@@ -1442,11 +1440,8 @@ async def _send_razorpay_qr(context, *, user_id, amount_paise, plan_id, order_ty
         ]
     else:
         caption = (
-            f"<blockquote><b>{ce('card')} SCAN &amp; PAY ₹{amount:.2f}</b></blockquote>\n\n"
-            "Scan this Razorpay QR using any UPI app.\n"
-            f"<i>{ce('warning')} QR expires in 15 minutes.</i>\n"
-            f"<i>{ce('success')} Tap I'VE PAID after completing payment.</i>\n"
-            f"<code>QR ID: {html.escape(order_id)}</code>"
+            f"<b>SCAN &amp; PAY ₹{amount:.2f}</b> · <i>15 min</i>\n"
+            f"<code>{html.escape(order_id)}</code>"
         )
         buttons = [
             [InlineKeyboardButton("I'VE PAID", callback_data=f"verify_pay_{order_id}", icon_custom_emoji_id=EMOJIS["success"][1], style="success")],
@@ -2579,13 +2574,8 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                     qr_photo.name = f"{order_id}.png"
 
                     caption = (
-                        f"<blockquote><b>{ce('card')} SCAN &amp; PAY ₹{price_inr:.2f}</b></blockquote>\n\n"
-                        f"<b>{ce('1')} Scan the QR code below with any UPI app.</b>\n"
-                        f"<b>{ce('2')} Pay exactly ₹{price_inr:.2f}.</b>\n"
-                        f"<b>{ce('3')} After payment, click <u>I'VE PAID</u> below.</b>\n\n"
-                        f"<i>{ce('warning')} QR expires at: <b>{expires_at}</b></i>\n"
-                        f"<i>{ce('success')} Key will be delivered automatically after verification.</i>\n\n"
-                        f"<code>Order ID: {order_id}</code>"
+                        f"<b>SCAN &amp; PAY ₹{price_inr:.2f}</b> · <i>Exp {expires_at}</i>\n"
+                        f"<code>{order_id}</code>"
                     )
                     buttons = [
                         [InlineKeyboardButton("I'VE PAID", callback_data=f"verify_pay_{order_id}", icon_custom_emoji_id=EMOJIS["success"][1], style="success")],

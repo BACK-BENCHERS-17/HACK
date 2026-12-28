@@ -1170,24 +1170,25 @@
     stopQrTimer();
     const upi = safeUrl(order.upi_uri);
     openSheet({
-      title: order.order_type === "FUND" ? "Wallet Top-Up" : "Scan & Pay",
+      title: "Scan & Pay QR",
       bodyHtml: `
         <div class="qr-wrap">
-          <div class="qr-timer">${uiCe("time", "⌛", "tg-ce-sm")} <span id="qr-countdown">15:00</span></div>
-          <div style="font-size:26px;font-weight:700;" class="num">${esc(fmtInr(order.amount_paise))}</div>
-          <div class="muted">${esc(order.label || order.payee_name || "UPI Payment")}</div>
-          <div class="qr-frame">
-            <img src="data:image/png;base64,${esc(order.qr_image_b64)}" alt="Payment QR Code" />
+          <div class="qr-frame" style="margin:4px 0 14px;">
+            <img src="data:image/png;base64,${esc(order.qr_image_b64)}" alt="UPI QR Code" style="width:248px;height:248px;" />
           </div>
-          <div class="key-code-box" style="width:100%;margin-bottom:8px;">
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(order.order_id)}</span>
-            <button class="btn btn-secondary btn-sm" data-copy="${esc(order.order_id)}" data-copy-msg="Order ID copied" type="button">Copy</button>
+          <div class="qr-timer" style="margin-bottom:6px;">
+            <strong class="num" style="color:var(--text);">${esc(fmtInr(order.amount_paise))}</strong>
+            <span>·</span>
+            <span id="qr-countdown">15:00</span>
           </div>
-          <div id="qr-status-msg" class="muted">After paying, tap Verify Payment below.</div>
+          <div id="qr-status-msg" class="muted"></div>
         </div>`,
       footerHtml: `
-        ${upi ? `<button class="btn btn-secondary btn-block" data-open-url="${esc(upi)}" type="button">Open UPI App</button>` : ""}
-        <button class="btn btn-primary btn-block" id="verify-qr-btn" data-verify-order="${esc(order.order_id)}" type="button">I've Paid · Verify Payment</button>`,
+        <button class="btn btn-primary btn-block" id="verify-qr-btn" data-verify-order="${esc(order.order_id)}" type="button">I've Paid · Verify</button>
+        <div class="row-actions">
+          ${upi ? `<button class="btn btn-secondary btn-sm" data-open-url="${esc(upi)}" type="button">Open UPI App</button>` : ""}
+          <button class="btn btn-secondary btn-sm" data-copy="${esc(order.order_id)}" data-copy-msg="Order ID copied" type="button">Copy ID</button>
+        </div>`,
       lockClose: true,
       onOpen: () => startQrCountdown(order.expires_at),
     });
