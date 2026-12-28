@@ -541,45 +541,60 @@
   }
 
   async function api(path, opts = {}) {
-    const headers = Object.assign({}, opts.headers || {});
-    if (initData) {
-      headers["Authorization"] = `tma ${initData}`;
-      headers["X-Telegram-Init-Data"] = initData;
-    }
-    const controller = new AbortController();
-    const timeoutMs = Number(opts.timeoutMs || 15000);
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    if (opts.signal) {
-      if (opts.signal.aborted) controller.abort();
-      else opts.signal.addEventListener("abort", () => controller.abort(), { once: true });
-    }
-    const fetchOpts = { ...opts, headers, signal: controller.signal };
-    delete fetchOpts.timeoutMs;
-    if (fetchOpts.body && typeof fetchOpts.body === "object") {
-      headers["Content-Type"] = "application/json";
-      fetchOpts.body = JSON.stringify(fetchOpts.body);
-    }
-    try {
-      const res = await fetch(path, fetchOpts);
-      let data = {};
-      try { data = await res.json(); } catch (_) {}
-      if (!res.ok) {
-        const err = new Error(data.error || `Request failed (${res.status})`);
-        err.status = res.status;
-        err.code = data.code || "";
-        throw err;
+    const method = String(opts.method || "GET").toUpperCase();
+    const isIdempotent = method === "GET" || method === "HEAD";
+    const maxAttempts = isIdempotent && !opts.noRetry ? 2 : 1;
+    const timeoutMs = Number(opts.timeoutMs || (method === "GET" ? 28000 : 35000));
+
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const headers = Object.assign({}, opts.headers || {});
+      if (initData) {
+        headers["Authorization"] = `tma ${initData}`;
+        headers["X-Telegram-Init-Data"] = initData;
       }
-      return data;
-    } catch (err) {
-      if (err && err.name === "AbortError") {
-        const aborted = new Error(opts.signal && opts.signal.aborted ? "Cancelled" : "Request timed out. Retry.");
-        aborted.aborted = true;
-        throw aborted;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      if (opts.signal) {
+        if (opts.signal.aborted) controller.abort();
+        else opts.signal.addEventListener("abort", () => controller.abort(), { once: true });
       }
-      throw err;
-    } finally {
-      clearTimeout(timer);
+      const fetchOpts = { ...opts, method, headers, signal: controller.signal };
+      delete fetchOpts.timeoutMs;
+      delete fetchOpts.noRetry;
+      if (fetchOpts.body && typeof fetchOpts.body === "object") {
+        headers["Content-Type"] = "application/json";
+        fetchOpts.body = JSON.stringify(fetchOpts.body);
+      }
+      try {
+        const res = await fetch(path, fetchOpts);
+        let data = {};
+        try { data = await res.json(); } catch (_) {}
+        if (!res.ok) {
+          const err = new Error(data.error || `Request failed (${res.status})`);
+          err.status = res.status;
+          err.code = data.code || "";
+          throw err;
+        }
+        return data;
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          const aborted = new Error(opts.signal && opts.signal.aborted ? "Cancelled" : "Request timed out. Please retry.");
+          aborted.aborted = true;
+          lastErr = aborted;
+          if (opts.signal && opts.signal.aborted) throw aborted;
+        } else {
+          lastErr = err;
+          if (err && err.status && err.status < 500) throw err;
+        }
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 600));
+        }
+      } finally {
+        clearTimeout(timer);
+      }
     }
+    throw lastErr || new Error("Network error. Please retry.");
   }
 
   function stopQrTimer() {
@@ -702,7 +717,7 @@
 
   function spotlightCardHtml(p, i) {
     const inStock = p.total_stock > 0 || Boolean(p.has_api_auto);
-    const badgeLbl = p.total_stock > 0 ? `${p.total_stock} left` : (p.has_api_auto ? "Auto Key" : "Out");
+    const badgeLbl = p.total_stock > 0 ? `${p.total_stock} left` : (p.has_api_auto ? "Auto" : "Out");
     const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "Soon";
     const mediaHtml = p.media_url && p.media_type !== "link"
       ? renderMediaEl(p.media_url, p.media_type, "", {
@@ -722,8 +737,8 @@
         </div>
         <div class="spot-body">
           <div class="spot-info">
-            <div class="spot-title">${p.media_url ? productCe(p, "tg-ce-sm") : ""}<span>${esc(p.name)}</span></div>
-            <div class="spot-sub">${esc(p.description_text || `${p.plans.length} plans available`)}</div>
+            <div class="spot-title"><span>${esc(p.name)}</span></div>
+            <div class="spot-sub">${p.plans.length} plan${p.plans.length === 1 ? "" : "s"}</div>
           </div>
           <span class="spot-price">${esc(priceText)}</span>
         </div>
@@ -732,7 +747,7 @@
 
   function productRowHtml(p, i) {
     const inStock = p.total_stock > 0 || Boolean(p.has_api_auto);
-    const stockLbl = p.total_stock > 0 ? `${p.total_stock} ready` : (p.has_api_auto ? "Auto Key" : "Out");
+    const stockTxt = p.total_stock > 0 ? `${p.total_stock} ready` : (p.has_api_auto ? "Auto Key" : "Out");
     const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "";
     const priceBadge = priceText
       ? `<span class="row-price">${esc(priceText)}</span>`
@@ -745,23 +760,28 @@
           <div class="row-title">
             <span class="row-title-text">${esc(p.name)}</span>
           </div>
-          <div class="row-sub">${esc(p.description_text || p.type_label)}</div>
           <div class="row-meta-inline">
-            <span class="badge ${inStock ? "badge-in" : "badge-out"}">${stockLbl}</span>
+            <span class="meta-dot ${inStock ? "dot-in" : "dot-out"}"></span>
+            <span>${esc(stockTxt)}</span>
+            <span>·</span>
             <span>${esc(p.type_label)}</span>
+            <span>·</span>
+            <span>${p.plans.length} plan${p.plans.length === 1 ? "" : "s"}</span>
           </div>
         </div>
         <div class="row-right">
           ${priceBadge}
+          ${CHEVRON_SVG}
         </div>
       </button>`;
   }
 
   function productCardHtml(p, i) {
     const inStock = p.total_stock > 0 || Boolean(p.has_api_auto);
-    const stockLbl = p.total_stock > 0 ? `${p.total_stock} in stock` : (p.has_api_auto ? "Auto Key" : "Out of stock");
+    const stockLbl = p.total_stock > 0 ? `${p.total_stock} ready` : (p.has_api_auto ? "Auto Key" : "Out");
     const priceText = p.from_price_paise != null ? `${fmtInr(discountedPaise(p.from_price_paise))}+` : "Soon";
-    const mediaHtml = p.media_url && p.media_type !== "link"
+    const hasVisualMedia = Boolean(p.media_url && p.media_type !== "link");
+    const mediaHtml = hasVisualMedia
       ? renderMediaEl(p.media_url, p.media_type, "", {
           alt: p.name,
           fallbackEmojiId: p.emoji_id,
@@ -781,12 +801,11 @@
         <div class="product-body">
           <div class="product-head">
             <div class="product-name">
-              ${productCe(p, "tg-ce-md")}
               <span class="product-name-text">${esc(p.name)}</span>
             </div>
             <div class="product-price">${esc(priceText)}</div>
           </div>
-          <p class="product-preview">${esc(p.description_text || "Instant key delivery after payment.")}</p>
+          <p class="product-preview">${esc(p.description_text || `${p.plans.length} plans available · Instant delivery`)}</p>
           <div class="product-foot">
             <div class="meta-pills">
               <span class="badge badge-soft">${p.plans.length} plan${p.plans.length === 1 ? "" : "s"}</span>
@@ -802,18 +821,16 @@
   function categoryPillsHtml(activeCat, isJump = false) {
     const attr = isJump ? "data-cat-jump" : "data-cat-filter";
     const pills = [
-      ["all", "All", "sparkle", "✨"],
-      ["root", "Root", "shield", "🛡"],
-      ["nonroot", "Non-Root", "mobile", "📱"],
-      ["ios", "iOS", "apple", "🍏"],
-      ["pc", "PC", "globe", "🌐"],
+      ["all", "All"],
+      ["root", "Root"],
+      ["nonroot", "Non-Root"],
+      ["ios", "iOS"],
+      ["pc", "PC"],
     ];
     return `
       <div class="chips-row">
-        ${pills.map(([k, lbl, ek, fb]) => `
-          <button class="chip-btn ${activeCat === k ? "active" : ""}" ${attr}="${k}" type="button">
-            ${uiCe(ek, fb, "tg-ce-sm")}<span>${lbl}</span>
-          </button>
+        ${pills.map(([k, lbl]) => `
+          <button class="chip-btn ${activeCat === k ? "active" : ""}" ${attr}="${k}" type="button">${lbl}</button>
         `).join("")}
       </div>`;
   }
@@ -823,7 +840,7 @@
     const stats = b.stats || { users: 0, products: 0, available_keys: 0 };
     const pool = state.allProducts.length ? state.allProducts : state.products;
     const spotlight = pool.slice(0, 5);
-    const listItems = pool.slice(0, 6);
+    const listItems = pool.slice(0, 8);
 
     return `
       <div class="search-box">
@@ -835,7 +852,7 @@
 
       ${spotlight.length ? `
         <div class="section-head" style="margin-top:4px;">
-          <h2 class="section-label">${uiCe("fire", "🔥", "tg-ce-sm")} Featured</h2>
+          <h2 class="section-label">Featured</h2>
           <button class="section-link" data-action="go-store" type="button">See all</button>
         </div>
         <div class="spotlight-track">${spotlight.map(spotlightCardHtml).join("")}</div>` : ""}
@@ -847,46 +864,45 @@
       </div>
 
       <div class="section-head">
-        <h2 class="section-label">${uiCe("game", "🎮", "tg-ce-sm")} All Panels</h2>
+        <h2 class="section-label">All Panels</h2>
         <button class="section-link" data-action="go-store" type="button">Browse</button>
       </div>
       ${listItems.length ? `<div class="group-card">${listItems.map(productRowHtml).join("")}</div>` : `
         <div class="empty-state">
-          <div class="empty-icon">${uiCe("stock", "📦", "tg-ce-xl")}</div>
           <h3>No panels yet</h3>
           <p>Admin will publish panels here shortly.</p>
         </div>`}
 
       <div class="section-head">
-        <h2 class="section-label">${uiCe("sparkle", "✨", "tg-ce-sm")} Quick Access</h2>
+        <h2 class="section-label">Quick Access</h2>
       </div>
       <div class="group-card anim-item" style="--i:2">
         <button class="list-row" data-action="open-stock" type="button">
-          <div class="row-icon icon-sm">${uiCe("stock", "📦", "tg-ce-md")}</div>
+          <div class="row-icon icon-svg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg></div>
           <div class="row-main">
             <div class="row-title">Live Stock</div>
-            <div class="row-sub">Available keys across every plan</div>
+            <div class="row-sub">Ready keys &amp; Auto API status</div>
           </div>
           ${CHEVRON_SVG}
         </button>
         <button class="list-row" data-action="open-setup" type="button">
-          <div class="row-icon icon-sm">${uiCe("rocket", "🚀", "tg-ce-md")}</div>
+          <div class="row-icon icon-svg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg></div>
           <div class="row-main">
             <div class="row-title">Setup Guide</div>
-            <div class="row-sub">Watch video &amp; channel tutorial</div>
+            <div class="row-sub">Tutorial video &amp; channel link</div>
           </div>
           ${CHEVRON_SVG}
         </button>
         <button class="list-row" data-action="open-downloads" type="button">
-          <div class="row-icon icon-sm">${uiCe("disk", "📀", "tg-ce-md")}</div>
+          <div class="row-icon icon-svg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></div>
           <div class="row-main">
             <div class="row-title">Downloads &amp; APKs</div>
-            <div class="row-sub">Latest files &amp; channel link</div>
+            <div class="row-sub">Latest panel files</div>
           </div>
           ${CHEVRON_SVG}
         </button>
         <button class="list-row" data-action="open-support" type="button">
-          <div class="row-icon icon-sm">${uiCe("contact", "📞", "tg-ce-md")}</div>
+          <div class="row-icon icon-svg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></div>
           <div class="row-main">
             <div class="row-title">Support</div>
             <div class="row-sub">${esc(b.support_user || "Contact admin")}</div>
@@ -1777,24 +1793,28 @@
     syncOfflineBanner();
     ensureLottieLoaded();
     try {
+      // Phase 1: fast essential load so UI paints immediately without timeout storms
       await Promise.all([
         loadBootstrap(),
         loadProducts(),
-        loadStock(),
-        loadLeaderboard(),
         loadMe(),
-        loadKeys(),
       ]);
-      // Preload premium emojis (wait up to 1.4s so they appear directly on first frame without flashing!)
-      const preloadIds = (state.bootstrap && state.bootstrap.preload_emoji_ids) || [];
-      if (preloadIds.length) {
-        await Promise.race([
-          preloadCustomEmojis(preloadIds),
-          new Promise((r) => setTimeout(r, 1400)),
-        ]);
-      }
+      // Render right away; custom emojis pop in smoothly once preloaded!
       render();
       handleStartParam();
+
+      // Phase 2: secondary data + emoji preload in background (non-blocking)
+      const preloadIds = (state.bootstrap && state.bootstrap.preload_emoji_ids) || [];
+      if (preloadIds.length) {
+        preloadCustomEmojis(preloadIds).catch(() => {});
+      }
+      Promise.allSettled([
+        loadStock(),
+        loadLeaderboard(),
+        loadKeys(),
+      ]).then(() => {
+        if (state.tab === "keys" || state.tab === "profile") render();
+      });
     } catch (err) {
       $("view-container").innerHTML = `
         <div class="empty-state">

@@ -539,7 +539,7 @@ class HealthServer:
         class Handler(BaseHTTPRequestHandler):
             def setup(self):
                 super().setup()
-                self.connection.settimeout(25)
+                self.connection.settimeout(45)
 
             def _handle_mini_app(self) -> bool:
                 try:

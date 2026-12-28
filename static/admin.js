@@ -29,6 +29,8 @@
     panelApi: null,
     panelBalance: null,
     panelCatalog: null,
+    catalogQuery: "",
+    catalogLoading: false,
     tickets: [],
     ticketFilter: "OPEN",
     payments: [],
@@ -308,22 +310,34 @@
           </div>
         </div>` : `<div class="card"><p class="muted" style="margin:0;">Only Super Admins can edit API credentials.</p></div>`}
 
-      ${adm.panelCatalog && adm.panelCatalog.length ? `
+      ${adm.panelCatalog && adm.panelCatalog.length ? (() => {
+        const q = String(adm.catalogQuery || "").trim().toLowerCase();
+        const filtered = q
+          ? adm.panelCatalog.filter((it) =>
+              String(it.id || "").toLowerCase().includes(q)
+              || String(it.name || it.product_name || "").toLowerCase().includes(q)
+              || String(it.duration || it.validity || "").toLowerCase().includes(q)
+            )
+          : adm.panelCatalog;
+        return `
         <div class="card">
           <div class="adm-row-between" style="margin-bottom:8px;">
-            <h3 class="card-title" style="margin:0;">Live Catalog (${adm.panelCatalog.length})</h3>
+            <h3 class="card-title" style="margin:0;">Live Catalog (${filtered.length} / ${adm.panelCatalog.length})</h3>
+            <button class="section-link" data-adm-api-cat-refresh="1" type="button">Refresh</button>
           </div>
-          <div class="adm-catalog-list">
-            ${adm.panelCatalog.map((it) => `
+          <input id="adm-cat-search" class="field-input" type="search" placeholder="Type name, ID, or duration to filter…" value="${esc(adm.catalogQuery || "")}" style="margin-bottom:9px;" />
+          <div class="adm-catalog-list" id="adm-cat-list">
+            ${filtered.length ? filtered.map((it) => `
               <div class="adm-log-row">
                 <div style="min-width:0;flex:1;">
                   <div style="font-size:13.5px;font-weight:600;">#${esc(it.id)} · ${esc(it.name || it.product_name || "Product")}</div>
-                  <div class="muted" style="font-size:12px;">${esc(it.duration || it.validity || "")} · $${esc(it.price || "0")} · ${it.in_stock === false ? "Out" : "In Stock"}</div>
+                  <div class="muted" style="font-size:12px;">${esc(it.duration || it.validity || "")} · $${esc(it.price || "0")} · <span style="color:${it.in_stock === false ? "var(--danger)" : "var(--success)"};">${it.in_stock === false ? "Out" : "In Stock"}</span></div>
                 </div>
                 <button class="btn btn-secondary btn-sm" data-adm-copy-api-id="${esc(it.id)}" type="button">Copy ID</button>
-              </div>`).join("")}
+              </div>`).join("") : `<p class="muted" style="margin:8px 0;">No matching products.</p>`}
           </div>
-        </div>` : ""}`;
+        </div>`;
+      })() : ""}`;
   }
 
   function renderTickets() {
@@ -541,6 +555,110 @@
     const c = document.getElementById("view-container");
     if (!c) return;
     c.innerHTML = renderAdminView();
+    const catInp = document.getElementById("adm-cat-search");
+    if (catInp) {
+      catInp.addEventListener("input", () => {
+        adm.catalogQuery = catInp.value;
+        const pos = catInp.selectionStart || catInp.value.length;
+        rerender();
+        const nextInp = document.getElementById("adm-cat-search");
+        if (nextInp) {
+          nextInp.focus();
+          try { nextInp.setSelectionRange(pos, pos); } catch (_) {}
+        }
+      });
+    }
+  }
+
+  async function ensureCatalogLoaded(force = false) {
+    if (!force && adm.panelCatalog && adm.panelCatalog.length) return adm.panelCatalog;
+    if (adm.catalogLoading) return adm.panelCatalog || [];
+    adm.catalogLoading = true;
+    try {
+      const res = await api(`/api/admin/panel-api/catalog${force ? "?refresh=1" : ""}`);
+      adm.panelCatalog = res.items || [];
+      return adm.panelCatalog;
+    } catch (_) {
+      return adm.panelCatalog || [];
+    } finally {
+      adm.catalogLoading = false;
+    }
+  }
+
+  function attachApiAutocomplete(inputEl, dropEl, onSelect) {
+    if (!inputEl || !dropEl) return;
+
+    function renderMatches() {
+      const q = inputEl.value.trim().toLowerCase();
+      const catalog = adm.panelCatalog || [];
+      if (!catalog.length) {
+        dropEl.innerHTML = adm.catalogLoading
+          ? `<div class="api-ac-empty">Loading API catalog…</div>`
+          : `<div class="api-ac-empty">Type an ID manually or connect Auto Key API.</div>`;
+        dropEl.classList.remove("hidden");
+        return;
+      }
+      const matches = q
+        ? catalog.filter((it) =>
+            String(it.id || "").toLowerCase().includes(q)
+            || String(it.name || "").toLowerCase().includes(q)
+            || String(it.duration || "").toLowerCase().includes(q)
+          )
+        : catalog;
+      const shown = matches.slice(0, 14);
+      if (!shown.length) {
+        dropEl.innerHTML = `<div class="api-ac-empty">No API product matching "${esc(inputEl.value.trim())}"</div>`;
+      } else {
+        dropEl.innerHTML = shown.map((it) => `
+          <button class="api-ac-item" type="button" data-pick-id="${esc(it.id)}" data-pick-name="${esc(it.name || "")}" data-pick-dur="${esc(it.duration || "")}" data-pick-price="${esc(it.price || "")}">
+            <div class="api-ac-main">
+              <strong>#${esc(it.id)} · ${esc(it.name || "Product")}</strong>
+              <span class="api-ac-meta">${esc(it.duration || "")}${it.price ? ` · $${esc(it.price)}` : ""}</span>
+            </div>
+            <span class="badge ${it.in_stock === false ? "badge-out" : "badge-in"}">${it.in_stock === false ? "Out" : "Ready"}</span>
+          </button>`).join("");
+      }
+      dropEl.classList.remove("hidden");
+    }
+
+    inputEl.addEventListener("focus", async () => {
+      renderMatches();
+      if (!adm.panelCatalog || !adm.panelCatalog.length) {
+        await ensureCatalogLoaded(false);
+        if (document.activeElement === inputEl) renderMatches();
+      }
+    });
+    inputEl.addEventListener("input", () => renderMatches());
+    dropEl.addEventListener("mousedown", (e) => {
+      const btn = e.target.closest("[data-pick-id]");
+      if (!btn) return;
+      e.preventDefault();
+      const picked = {
+        id: btn.dataset.pickId,
+        name: btn.dataset.pickName,
+        duration: btn.dataset.pickDur,
+        price: btn.dataset.pickPrice,
+      };
+      inputEl.value = picked.id;
+      dropEl.classList.add("hidden");
+      if (onSelect) onSelect(picked);
+    });
+    dropEl.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-pick-id]");
+      if (!btn) return;
+      const picked = {
+        id: btn.dataset.pickId,
+        name: btn.dataset.pickName,
+        duration: btn.dataset.pickDur,
+        price: btn.dataset.pickPrice,
+      };
+      inputEl.value = picked.id;
+      dropEl.classList.add("hidden");
+      if (onSelect) onSelect(picked);
+    });
+    inputEl.addEventListener("blur", () => {
+      setTimeout(() => dropEl.classList.add("hidden"), 180);
+    });
   }
 
   function startBcastPoll(jobId) {
@@ -649,14 +767,18 @@
               <div class="adm-row-between">
                 <div>
                   <strong>${esc(pl.duration)}</strong> · ${esc(fmtInr(pl.price_paise))}
-                  <div class="muted" style="font-size:12px;">Stock: ${pl.stock} ready · ${pl.sold} sold ${pl.api_enabled ? `· Auto API #${esc(pl.api_product_id)}` : ""}</div>
+                  <div class="muted" style="font-size:12px;">Stock: ${pl.stock} ready · ${pl.sold} sold ${pl.api_enabled ? `· <span style="color:var(--primary);">Auto API #${esc(pl.api_product_id)}</span>` : ""}</div>
                 </div>
                 <button class="btn btn-danger btn-sm" data-adm-del-plan="${pl.id}" data-prod-id="${prod.id}" type="button">Del</button>
               </div>
-              <div class="input-row" style="margin-top:8px;">
-                <input id="pl-api-${pl.id}" class="field-input" value="${esc(pl.api_product_id)}" placeholder="API Product ID (e.g. 1738770227)" style="font-size:12.5px;" />
-                <button class="btn btn-secondary btn-sm" data-adm-link-plan="${pl.id}" data-prod-id="${prod.id}" type="button">Save API</button>
+              <div class="api-ac-wrap" style="margin-top:8px;">
+                <div class="input-row">
+                  <input id="pl-api-${pl.id}" class="field-input" value="${esc(pl.api_product_id)}" placeholder="Search API name or ID…" autocomplete="off" style="font-size:12.5px;" />
+                  <button class="btn btn-primary btn-sm" data-adm-link-plan="${pl.id}" data-prod-id="${prod.id}" type="button">Save</button>
+                </div>
+                <div id="pl-api-drop-${pl.id}" class="api-ac-drop hidden"></div>
               </div>
+              <div id="pl-api-sel-${pl.id}" class="muted" style="font-size:11.5px;margin-top:4px;">${pl.api_product_name ? `Linked: ${esc(pl.api_product_name)}` : "Type to search live AnixMods catalog"}</div>
             </div>`).join("") : `<p class="muted">No plans yet.</p>`}
         </div>
         <div class="card" style="margin-top:10px;">
@@ -665,9 +787,42 @@
             <input id="np-dur" class="field-input" placeholder="e.g. 1 Day, 12 Hours" />
             <input id="np-price" class="field-input" type="number" min="0" step="1" placeholder="Price ₹" />
           </div>
-          <input id="np-api" class="field-input" placeholder="Optional API Product ID" style="margin-top:8px;" />
+          <div class="api-ac-wrap" style="margin-top:8px;">
+            <input id="np-api" class="field-input" placeholder="Optional: type API product name or ID…" autocomplete="off" />
+            <div id="np-api-drop" class="api-ac-drop hidden"></div>
+          </div>
+          <div id="np-api-sel" class="muted" style="font-size:11.5px;margin-top:4px;"></div>
           <button class="btn btn-primary btn-block" style="margin-top:9px;" id="np-add-btn" type="button">+ Add Plan</button>
         </div>`,
+    });
+
+    // Warm catalog in background so autocomplete pops up instantly when typing
+    ensureCatalogLoaded(false).catch(() => {});
+
+    let pickedNewName = "";
+    attachApiAutocomplete(
+      document.getElementById("np-api"),
+      document.getElementById("np-api-drop"),
+      (it) => {
+        pickedNewName = it.name || "";
+        const sel = document.getElementById("np-api-sel");
+        if (sel) sel.textContent = `Selected: #${it.id} · ${it.name}${it.duration ? ` (${it.duration})` : ""}${it.price ? ` · $${it.price}` : ""}`;
+        const durEl = document.getElementById("np-dur");
+        if (durEl && !durEl.value.trim() && it.duration) durEl.value = it.duration;
+      },
+    );
+
+    prod.plans.forEach((pl) => {
+      attachApiAutocomplete(
+        document.getElementById(`pl-api-${pl.id}`),
+        document.getElementById(`pl-api-drop-${pl.id}`),
+        (it) => {
+          const sel = document.getElementById(`pl-api-sel-${pl.id}`);
+          if (sel) sel.textContent = `Selected: #${it.id} · ${it.name}${it.duration ? ` (${it.duration})` : ""}${it.price ? ` · $${it.price}` : ""} — tap Save to link`;
+          const inp = document.getElementById(`pl-api-${pl.id}`);
+          if (inp) inp.dataset.apiName = it.name || "";
+        },
+      );
     });
 
     document.getElementById("np-add-btn").onclick = async () => {
@@ -678,6 +833,7 @@
             duration: document.getElementById("np-dur").value.trim(),
             price_rupees: Number(document.getElementById("np-price").value),
             api_product_id: document.getElementById("np-api").value.trim(),
+            api_product_name: pickedNewName,
           },
         });
         haptic("success");
@@ -854,10 +1010,14 @@
     }
     if (t.dataset.admLinkPlan) {
       const plId = Number(t.dataset.admLinkPlan);
-      const val = (document.getElementById(`pl-api-${plId}`) || {}).value || "";
+      const inp = document.getElementById(`pl-api-${plId}`);
+      const val = (inp && inp.value) ? inp.value.trim() : "";
+      const apiName = (inp && inp.dataset.apiName) ? inp.dataset.apiName : undefined;
       try {
-        await api(`/api/admin/plans/${plId}`, { method: "PATCH", body: { api_product_id: val.trim(), api_enabled: Boolean(val.trim()) } });
-        haptic("success"); toast(val.trim() ? "API linked!" : "API unlinked.", "success");
+        const body = { api_product_id: val, api_enabled: Boolean(val) };
+        if (apiName !== undefined) body.api_product_name = apiName;
+        await api(`/api/admin/plans/${plId}`, { method: "PATCH", body });
+        haptic("success"); toast(val ? "API linked!" : "API unlinked.", "success");
         await loadSubtab("products"); rerender();
         if (h().refreshStore) h().refreshStore();
       } catch (err) { toast(err.message, "error"); }
@@ -884,11 +1044,12 @@
       } catch (err) { toast(err.message, "error"); }
       return;
     }
-    if (t.dataset.admApiCat) {
+    if (t.dataset.admApiCat || t.dataset.admApiCatRefresh) {
       try {
-        const res = await api("/api/admin/panel-api/catalog");
+        const force = Boolean(t.dataset.admApiCatRefresh);
+        const res = await api(`/api/admin/panel-api/catalog${force ? "?refresh=1" : ""}`);
         adm.panelCatalog = res.items || [];
-        toast(`Loaded ${adm.panelCatalog.length} products.`, "success");
+        toast(`Loaded ${adm.panelCatalog.length} products${res.cached ? " (cached)" : ""}.`, "success");
         rerender();
       } catch (err) { toast(err.message, "error"); }
       return;

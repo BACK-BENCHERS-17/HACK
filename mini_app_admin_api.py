@@ -52,6 +52,11 @@ _BCAST_LOCK = threading.Lock()
 _BCAST_JOBS: Dict[str, Dict[str, Any]] = {}
 _LAST_BCAST_JOB_ID: Optional[str] = None
 
+# In-memory TTL cache for external Panel API catalog (makes live autocomplete instant!)
+_CATALOG_CACHE_LOCK = threading.Lock()
+_CATALOG_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+_CATALOG_CACHE_TTL = 300.0  # 5 minutes
+
 # Settings keys editable directly from the Admin Console
 _EDITABLE_SETTING_KEYS = {
     "global_brand_name",
@@ -859,6 +864,8 @@ def handle_admin_request(
                     return True
                 enc = _payment_cipher(bot_token).encrypt(new_key.encode()).decode()
                 _set_setting(mongo_db, "panel_api_credentials", {"base_url": base_url, "api_key_enc": enc})
+                with _CATALOG_CACHE_LOCK:
+                    _CATALOG_CACHE.clear()
                 _log_admin(mongo_db, uid, "Connected Panel API", base_url)
                 _json_response(handler, 200, {"ok": True, "configured": True, "base_url": base_url, "balance": bal})
                 return True
@@ -877,6 +884,8 @@ def handle_admin_request(
             if not require_super():
                 return True
             _set_setting(mongo_db, "panel_api_credentials", None)
+            with _CATALOG_CACHE_LOCK:
+                _CATALOG_CACHE.clear()
             _log_admin(mongo_db, uid, "Removed Panel API key", "Cleared encrypted credentials")
             _json_response(handler, 200, {"ok": True, "configured": False})
             return True
@@ -898,11 +907,36 @@ def handle_admin_request(
             if not api_key:
                 _json_response(handler, 400, {"ok": False, "error": err or "Panel API key not configured."})
                 return True
-            try:
-                items = panel_api_client.fetch_catalog(base_url, api_key)
-                _json_response(handler, 200, {"ok": True, "items": items})
-            except panel_api_client.PanelAPIError as exc:
-                _json_response(handler, 502, {"ok": False, "error": str(exc)})
+            force_refresh = str((params.get("refresh") or [""])[0]).lower() in ("1", "true", "yes")
+            q_filter = str((params.get("q") or [""])[0]).strip().lower()
+            cache_key = hashlib.sha256(f"{base_url}::{api_key}".encode("utf-8")).hexdigest()[:24]
+            now = time.monotonic()
+            items: Optional[List[Dict[str, Any]]] = None
+            cached = False
+            if not force_refresh:
+                with _CATALOG_CACHE_LOCK:
+                    hit = _CATALOG_CACHE.get(cache_key)
+                    if hit and hit[0] > now:
+                        items = hit[1]
+                        cached = True
+            if items is None:
+                try:
+                    items = panel_api_client.fetch_catalog(base_url, api_key)
+                    with _CATALOG_CACHE_LOCK:
+                        _CATALOG_CACHE[cache_key] = (now + _CATALOG_CACHE_TTL, items)
+                except panel_api_client.PanelAPIError as exc:
+                    _json_response(handler, 502, {"ok": False, "error": str(exc)})
+                    return True
+            if q_filter:
+                out_items = [
+                    it for it in items
+                    if q_filter in str(it.get("id") or "").lower()
+                    or q_filter in str(it.get("name") or "").lower()
+                    or q_filter in str(it.get("duration") or "").lower()
+                ]
+            else:
+                out_items = items
+            _json_response(handler, 200, {"ok": True, "items": out_items, "total": len(items), "cached": cached})
             return True
 
         # ── 6. Tickets ──────────────────────────────────────────────────

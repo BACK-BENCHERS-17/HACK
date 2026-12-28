@@ -283,6 +283,30 @@ class MiniAppAdminAPITests(unittest.TestCase):
         self.assertEqual(mini_app_api._guess_tg_media_mime("file_3.mov"), "video/mp4")
         self.assertEqual(mini_app_api._guess_tg_media_mime("photos/file_1.jpg"), "image/jpeg")
 
+    def test_catalog_cache_and_live_query_filter(self):
+        mini_app_admin_api._CATALOG_CACHE.clear()
+        fake_items = [
+            {"id": "1738770227", "name": "ABCD MODAPK", "duration": "12 Hours", "price": "0.40", "in_stock": True},
+            {"id": "9999999999", "name": "DRIP CLIENT", "duration": "1 Day", "price": "0.80", "in_stock": True},
+        ]
+        with patch("panel_api_client.fetch_balance", return_value="10.00"), \
+             patch("panel_api_client.fetch_catalog", return_value=fake_items) as mock_cat:
+            _call(self.db, "POST", "/api/admin/panel-api", SUPER_ADMIN_ID, body={
+                "base_url": "https://anixmodspanel.lol",
+                "api_key": "sp_sk_live_cache_test_key",
+            })
+            st, r1 = _call(self.db, "GET", "/api/admin/panel-api/catalog?q=drip", SUPER_ADMIN_ID)
+            self.assertEqual(st, 200)
+            self.assertEqual(len(r1["items"]), 1)
+            self.assertEqual(r1["items"][0]["id"], "9999999999")
+            self.assertFalse(r1["cached"])
+
+            st, r2 = _call(self.db, "GET", "/api/admin/panel-api/catalog?q=1738", SUPER_ADMIN_ID)
+            self.assertEqual(st, 200)
+            self.assertTrue(r2["cached"])
+            self.assertEqual(r2["items"][0]["name"], "ABCD MODAPK")
+            self.assertEqual(mock_cat.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
