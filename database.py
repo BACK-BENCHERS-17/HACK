@@ -926,24 +926,40 @@ class DatabaseManager:
     # ------------------------------------------------------------------
     # Tickets
     # ------------------------------------------------------------------
-    async def create_ticket(self, user_id: int, message: str) -> int:
+    async def create_ticket(self, user_id: int, message: str, source: str = "bot") -> int:
         _id = await self._next_id("tickets")
         await asyncio.to_thread(self.db.tickets.insert_one, {
             "_id": _id, "user_id": user_id, "message": message, "reply": None,
-            "status": "OPEN", "created_at": datetime.now().isoformat(), "resolved_at": None,
+            "source": source, "status": "OPEN", "admin_pins": [],
+            "created_at": datetime.now().isoformat(), "resolved_at": None,
         })
         return _id
+
+    async def get_ticket(self, ticket_id: int) -> dict:
+        return await asyncio.to_thread(
+            lambda: self._wrap(self.db.tickets.find_one({"_id": int(ticket_id)}))
+        )
+
+    async def save_ticket_admin_pins(self, ticket_id: int, pins: List[dict]):
+        await asyncio.to_thread(
+            self.db.tickets.update_one,
+            {"_id": int(ticket_id)},
+            {"$set": {"admin_pins": list(pins)}},
+        )
 
     async def get_open_tickets(self) -> List[dict]:
         return await asyncio.to_thread(lambda: self._wrap_many(self.db.tickets.find({"status": "OPEN"}).sort("created_at", ASCENDING)))
 
-    async def reply_ticket(self, ticket_id: int, reply: str) -> int:
+    async def reply_ticket(self, ticket_id: int, reply: str, admin_id: Optional[int] = None) -> int:
         def _op():
             ticket = self.db.tickets.find_one({"_id": int(ticket_id)})
             if not ticket: return 0
-            self.db.tickets.update_one({"_id": int(ticket_id)}, {"$set": {
+            sets = {
                 "reply": reply, "status": "CLOSED", "resolved_at": datetime.now().isoformat(),
-            }})
+            }
+            if admin_id is not None:
+                sets["replied_by"] = int(admin_id)
+            self.db.tickets.update_one({"_id": int(ticket_id)}, {"$set": sets})
             return ticket["user_id"]
         return await asyncio.to_thread(_op)
 

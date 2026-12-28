@@ -689,6 +689,86 @@ def _support_url(support_user: str) -> str:
     return ""
 
 
+def _mini_app_direct_url(bot_username: str) -> str:
+    env_url = os.environ.get("MINI_APP_DIRECT_URL", "").strip()
+    if _is_http_url(env_url):
+        return env_url
+    clean_uname = str(bot_username or "").lstrip("@").strip()
+    if re.fullmatch(r"[A-Za-z0-9_]{3,64}", clean_uname):
+        return f"https://t.me/{clean_uname}/app"
+    return "https://t.me/IRFAN_PANEL_STORE_BOT/app"
+
+
+def _notify_admins_ticket_sync(
+    mongo_db,
+    bot_token: str,
+    admin_ids: List[int],
+    *,
+    ticket_id: int,
+    auth_user: Dict[str, Any],
+    message: str,
+):
+    """Send & auto-pin a rich Telegram ticket alert to all admins from Mini App."""
+    if not bot_token or not admin_ids:
+        return
+    uid = int(auth_user["id"])
+    full_name = " ".join(p for p in (auth_user.get("first_name"), auth_user.get("last_name")) if p).strip() or "User"
+    uname = str(auth_user.get("username") or "").lstrip("@")
+    uname_display = f"@{html.escape(uname)}" if uname else "No username"
+    profile_url = f"https://t.me/{uname}" if uname else f"tg://user?id={uid}"
+    when_str = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    text = (
+        f"<blockquote><b>🎫 NEW SUPPORT TICKET #{ticket_id}</b>\n"
+        f"<b>Source:</b> Mini App · {when_str}</blockquote>\n\n"
+        f"<b>From:</b> {html.escape(full_name)} ({uname_display})\n"
+        f"<b>User ID:</b> <code>{uid}</code>\n\n"
+        f"<b>Message:</b>\n<blockquote>{html.escape(message)}</blockquote>"
+    )
+    markup = {
+        "inline_keyboard": [
+            [{"text": "Reply & Close", "callback_data": f"adm_tkt_{ticket_id}", "style": "success"}],
+            [
+                {"text": "View Profile", "url": profile_url, "style": "primary"},
+                {"text": "User Info", "callback_data": f"adm_uinfo_{uid}"},
+            ],
+            [{"text": "Copy ID", "copy_text": {"text": str(uid)}}],
+        ]
+    }
+    base_api = f"https://api.telegram.org/bot{bot_token}"
+    pins = []
+    for admin_id in admin_ids:
+        try:
+            resp = _TG_SESSION.post(
+                f"{base_api}/sendMessage",
+                json={
+                    "chat_id": int(admin_id),
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "reply_markup": markup,
+                },
+                timeout=6.0,
+            )
+            data = resp.json() if resp.status_code == 200 else {}
+            msg_id = ((data.get("result") or {}).get("message_id")) if data.get("ok") else None
+            if msg_id:
+                try:
+                    _TG_SESSION.post(
+                        f"{base_api}/pinChatMessage",
+                        json={"chat_id": int(admin_id), "message_id": int(msg_id), "disable_notification": True},
+                        timeout=4.0,
+                    )
+                    pins.append({"chat_id": int(admin_id), "message_id": int(msg_id)})
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.debug("Mini App ticket notify skipped (%s).", type(exc).__name__)
+    if pins:
+        try:
+            mongo_db.tickets.update_one({"_id": int(ticket_id)}, {"$set": {"admin_pins": pins}})
+        except Exception:
+            pass
+
+
 def _serialize_products_sync(mongo_db, category: str = "all", query: str = "") -> List[Dict[str, Any]]:
     norm_cat = _normalize_category(category)
     find_q: Dict[str, Any] = {"is_active": 1}
@@ -1045,6 +1125,7 @@ def handle_http_request(
                 "faq_text": _clean_html_to_text(_get_setting_sync(mongo_db, "faq_text", "")),
                 "tos_text": _clean_html_to_text(_get_setting_sync(mongo_db, "tos_text", "")),
                 "bot_username": bot_uname,
+                "mini_app_url": _mini_app_direct_url(bot_uname),
                 "custom_emojis": custom_emojis_map,
                 "stats": {
                     "users": users_cnt,
@@ -1757,14 +1838,29 @@ def handle_http_request(
                 "user_id": uid,
                 "message": message,
                 "reply": None,
+                "source": "mini_app",
                 "status": "OPEN",
+                "admin_pins": [],
                 "created_at": datetime.now().isoformat(),
                 "resolved_at": None,
             })
+            # Notify & pin in admin Telegram chats in background so HTTP responds instantly
+            threading.Thread(
+                target=_notify_admins_ticket_sync,
+                kwargs={
+                    "mongo_db": mongo_db,
+                    "bot_token": bot_token,
+                    "admin_ids": admin_ids,
+                    "ticket_id": tid,
+                    "auth_user": auth_user,
+                    "message": message,
+                },
+                daemon=True,
+            ).start()
             _json_response(handler, 200, {
                 "ok": True,
                 "ticket_id": tid,
-                "message": f"Ticket #{tid} opened! Admin will reply soon via Telegram.",
+                "message": f"Ticket #{tid} opened! Admin has been notified on Telegram.",
             })
             return True
 

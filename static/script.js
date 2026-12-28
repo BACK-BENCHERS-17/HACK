@@ -529,9 +529,11 @@
       }
       if (!initData) {
         $("browser-banner").classList.remove("hidden");
-        if (b.bot_username) {
+        const directUrl = safeUrl(b.mini_app_url || (b.bot_username ? `https://t.me/${b.bot_username}/app` : "https://t.me/IRFAN_PANEL_STORE_BOT/app"));
+        if (directUrl) {
           const link = $("open-bot-link");
-          link.href = `https://t.me/${encodeURIComponent(b.bot_username)}`;
+          link.href = directUrl;
+          link.textContent = "Open in Telegram";
           link.classList.remove("hidden");
         }
       }
@@ -1292,9 +1294,11 @@
     if (action === "open-stock") return openStockSheet();
     if (action === "open-downloads") return openDownloadsSheet();
     if (action === "prompt-tg") {
-      if (state.bootstrap && state.bootstrap.bot_username) {
-        return openExternal(`https://t.me/${state.bootstrap.bot_username}`);
-      }
+      const directUrl = safeUrl(
+        (state.bootstrap && state.bootstrap.mini_app_url)
+        || (state.bootstrap && state.bootstrap.bot_username ? `https://t.me/${state.bootstrap.bot_username}/app` : "https://t.me/IRFAN_PANEL_STORE_BOT/app")
+      );
+      if (directUrl) return openExternal(directUrl);
       return toast("Open this store inside Telegram to purchase.", "info");
     }
     if (action === "open-support") {

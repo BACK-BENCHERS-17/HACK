@@ -1141,11 +1141,33 @@ def _setup_video_kb(has_video: bool, enabled: bool) -> InlineKeyboardMarkup:
             icon_custom_emoji_id=EMOJIS["outbox"][1],
             style="success",
         )],
+        [
+            InlineKeyboardButton(
+                "Edit Guide / Channel Link",
+                callback_data="adm_edit_howto_vid",
+                icon_custom_emoji_id=EMOJIS["link"][1],
+                style="primary",
+            ),
+            InlineKeyboardButton(
+                "Edit Download Channel",
+                callback_data="adm_set_dl_link",
+                icon_custom_emoji_id=EMOJIS["disk"][1],
+                style="primary",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "Edit Guide Text",
+                callback_data="adm_edit_howto_text",
+                icon_custom_emoji_id=EMOJIS["memo"][1],
+                style="primary",
+            ),
+        ],
     ]
     if has_video:
         buttons.append([
             InlineKeyboardButton(
-                "Edit Caption",
+                "Edit Video Caption",
                 callback_data="adm_set_setup_caption",
                 icon_custom_emoji_id=EMOJIS["pencil"][1],
                 style="primary",
@@ -1790,16 +1812,112 @@ def pagination_kb(current_page: int, total_pages: int, prefix: str, back_cb: str
     return buttons
 
 
-async def notify_admins(context: ContextTypes.DEFAULT_TYPE, text: str, reply_markup=None):
-    """Helper to broadcast notifications to all configured ADMIN_IDS."""
+async def _pin_message_safe(bot_client, chat_id: int, message_id: int, *, disable_notification: bool = True) -> bool:
+    """Pin an important message without crashing when chat lacks pin permissions."""
+    pin_fn = getattr(bot_client, "pin_chat_message", None)
+    if not bot_client or not message_id or not callable(pin_fn):
+        return False
+    try:
+        await pin_fn(chat_id=chat_id, message_id=message_id, disable_notification=disable_notification)
+        return True
+    except Exception as exc:
+        logger.debug("Pin skipped for chat %s (%s).", chat_id, type(exc).__name__)
+        return False
+
+
+async def _unpin_message_safe(bot_client, chat_id: int, message_id: int) -> bool:
+    unpin_fn = getattr(bot_client, "unpin_chat_message", None)
+    if not bot_client or not message_id or not callable(unpin_fn):
+        return False
+    try:
+        await unpin_fn(chat_id=chat_id, message_id=message_id)
+        return True
+    except Exception:
+        return False
+
+
+def _format_user_identity(user_doc: dict | None, fallback_user=None, user_id: int | None = None) -> tuple:
+    """Return (display_name, uname_clean, uid, profile_url) cleanly for ticket/alert cards."""
+    uid = int(user_id or (user_doc or {}).get("user_id") or (user_doc or {}).get("_id") or getattr(fallback_user, "id", 0) or 0)
+    fname = (getattr(fallback_user, "first_name", None) or (user_doc or {}).get("first_name") or "").strip()
+    lname = (getattr(fallback_user, "last_name", None) or "").strip()
+    display_name = f"{fname} {lname}".strip() or "User"
+    uname = (getattr(fallback_user, "username", None) or (user_doc or {}).get("username") or "").lstrip("@").strip()
+    profile_url = f"https://t.me/{uname}" if uname else f"tg://user?id={uid}"
+    return display_name, uname, uid, profile_url
+
+
+def _format_short_ts(iso_str: str | None) -> str:
+    if not iso_str:
+        return datetime.now().strftime("%d %b %Y, %I:%M %p")
+    try:
+        return datetime.fromisoformat(str(iso_str)).strftime("%d %b %Y, %I:%M %p")
+    except Exception:
+        return str(iso_str)[:16].replace("T", " ")
+
+
+async def _render_admin_ticket_screen(update: Update, context: ContextTypes.DEFAULT_TYPE, page: int = 0):
+    tkts = await db.get_open_tickets()
+    if not tkts:
+        await safe_edit_text(
+            update, context,
+            f"<blockquote>{ce('success')} <b>No open support tickets!</b></blockquote>\n\n<i>All user tickets are resolved.</i>",
+            back_kb("admin_main"),
+        )
+        return
+    total = len(tkts)
+    page = max(0, min(page, total - 1))
+    t = tkts[page]
+    t_uid = int(t["user_id"])
+    u_doc = await db.get_user(t_uid)
+    name, uname, uid, profile_url = _format_user_identity(u_doc, user_id=t_uid)
+    uname_display = f"@{html.escape(uname)}" if uname else "No username"
+    source_label = "Mini App" if t.get("source") == "mini_app" else "Bot Chat"
+    when_str = _format_short_ts(t.get("created_at"))
+    text = (
+        f"<blockquote><b>{ce('ticket')} OPEN TICKET #{t['id']} ({page + 1}/{total})</b>\n"
+        f"<b>Source:</b> {source_label} · {when_str}</blockquote>\n\n"
+        f"<b>{ce('user')} From:</b> {html.escape(name)} ({uname_display})\n"
+        f"<b>ID:</b> <code>{uid}</code>\n\n"
+        f"<b>{ce('chat')} Message:</b>\n<blockquote>{html.escape(str(t.get('message') or ''))}</blockquote>"
+    )
+    buttons = [
+        [InlineKeyboardButton("Reply & Close", callback_data=f"adm_tkt_{t['id']}", style="success", icon_custom_emoji_id=EMOJIS["chat"][1])],
+        [
+            InlineKeyboardButton("View Profile", url=profile_url, style="primary", icon_custom_emoji_id=EMOJIS["user"][1]),
+            InlineKeyboardButton("User Info", callback_data=f"adm_uinfo_{uid}", icon_custom_emoji_id=EMOJIS["search"][1]),
+        ],
+        [InlineKeyboardButton("Copy ID", copy_text=CopyTextButton(text=str(uid)))],
+    ]
+    if total > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("Prev", callback_data=f"adm_tkts_{page - 1}", icon_custom_emoji_id=EMOJIS["left"][1]))
+        nav.append(InlineKeyboardButton(f"{page + 1}/{total}", callback_data=f"adm_tkts_{page}"))
+        if page < total - 1:
+            nav.append(InlineKeyboardButton("Next", callback_data=f"adm_tkts_{page + 1}", icon_custom_emoji_id=EMOJIS["right"][1]))
+        buttons.append(nav)
+    buttons.append([InlineKeyboardButton("Back", callback_data="admin_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")])
+    await safe_edit_text(update, context, text, InlineKeyboardMarkup(buttons))
+
+
+async def notify_admins(context: ContextTypes.DEFAULT_TYPE, text: str, reply_markup=None, *, pin: bool = False):
+    """Broadcast notifications to all configured ADMIN_IDS; optionally pin important alerts."""
+    sent_refs = []
     for admin_id in ADMIN_IDS:
         try:
             kwargs = {"chat_id": admin_id, "text": text, "parse_mode": ParseMode.HTML}
             if reply_markup is not None:
                 kwargs["reply_markup"] = reply_markup
-            await context.bot.send_message(**kwargs)
+            sent = await context.bot.send_message(**kwargs)
+            msg_id = getattr(sent, "message_id", None)
+            if msg_id:
+                sent_refs.append({"chat_id": admin_id, "message_id": msg_id})
+                if pin:
+                    await _pin_message_safe(context.bot, admin_id, msg_id, disable_notification=True)
         except Exception as e:
             logger.warning(f"Failed to notify admin {admin_id}: {e}")
+    return sent_refs
 
 
 async def safe_edit_text(update: Update, context: ContextTypes.DEFAULT_TYPE,
@@ -2134,7 +2252,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("Open Store", callback_data="user_buy_hack", icon_custom_emoji_id=EMOJIS["cart"][1], style="success")],
             ])
             try:
-                await _send_media_message(
+                sent_setup = await _send_media_message(
                     context.bot,
                     chat_id,
                     setup_caption,
@@ -2143,6 +2261,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     media_type=setup_type,
                     header_text=f"<blockquote><b>{ce('rocket')} QUICK SETUP GUIDE</b></blockquote>",
                 )
+                if getattr(sent_setup, "message_id", None):
+                    await _pin_message_safe(context.bot, chat_id, sent_setup.message_id, disable_notification=True)
             except Exception as exc:
                 logger.warning("First-start setup video send failed (%s).", type(exc).__name__)
 
@@ -2694,10 +2814,12 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                                 [InlineKeyboardButton("Copy Key", copy_text=CopyTextButton(text=str(info['key'])), style="success")],
                                 *main_menu_kb().inline_keyboard,
                             ])
-                            await _send_text_with_optional_effect(
+                            delivered_msg = await _send_text_with_optional_effect(
                                 context.bot, user_id, key_text, delivered_kb,
                                 message_effect_id=EFFECT_PARTY,
                             )
+                            if getattr(delivered_msg, "message_id", None):
+                                await _pin_message_safe(context.bot, user_id, delivered_msg.message_id, disable_notification=True)
 
                             user_obj = await db.get_user(user_id)
                             uname = (user_obj.get("username") or "").lstrip("@")
@@ -2722,6 +2844,19 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                                 f"<blockquote>{ce('warning')} <b>Payment received but key delivery failed: {msg}</b>\n"
                                 f"Please contact support with Order ID: <code>{order_id}</code></blockquote>",
                                 back_kb("user_main"))
+                            await notify_admins(
+                                context,
+                                f"<blockquote><b>{ce('siren')} URGENT: PAID BUT OUT OF STOCK!</b></blockquote>\n"
+                                f"<b>User ID:</b> <code>{user_id}</code>\n"
+                                f"<b>Order ID:</b> <code>{order_id}</code>\n"
+                                f"<b>UTR:</b> <code>{html.escape(str(utr))}</code>\n"
+                                f"<b>Error:</b> {html.escape(str(msg))}",
+                                reply_markup=InlineKeyboardMarkup([
+                                    [InlineKeyboardButton("User Info", callback_data=f"adm_uinfo_{user_id}", icon_custom_emoji_id=EMOJIS["search"][1], style="primary")],
+                                    [InlineKeyboardButton("Copy Order ID", copy_text=CopyTextButton(text=str(order_id)))],
+                                ]),
+                                pin=True,
+                            )
                         return
 
                     elif result.get("status") in ("expired", "cancelled"):
@@ -2779,13 +2914,16 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
             await query.answer()
             text = await db.get_setting("how_to_text")
             vid = await db.get_setting("how_to_video")
+            dl_channel = await db.get_setting("global_channel_link", "")
             setup_url = await db.get_setting("setup_video_url", None)
             setup_type = await db.get_setting("setup_video_type", None)
             buttons = []
             if _is_valid_media(setup_url, setup_type):
                 buttons.append([InlineKeyboardButton("Watch Setup Video", callback_data="user_setup_video", style="success", icon_custom_emoji_id=EMOJIS["rocket"][1])])
             if vid and _is_valid_http_url(vid):
-                buttons.append([InlineKeyboardButton("Watch Tutorial Link", url=vid, style="primary", icon_custom_emoji_id=EMOJIS["link"][1])])
+                buttons.append([InlineKeyboardButton("Tutorial / Channel Link", url=vid, style="primary", icon_custom_emoji_id=EMOJIS["link"][1])])
+            if dl_channel and _is_valid_http_url(dl_channel) and dl_channel != vid:
+                buttons.append([InlineKeyboardButton("Download Channel", url=dl_channel, style="primary", icon_custom_emoji_id=EMOJIS["disk"][1])])
 
             buttons.append([InlineKeyboardButton("BUY PANEL", callback_data="user_buy_hack", icon_custom_emoji_id=EMOJIS["cart"][1], style="primary")])
             buttons.append([InlineKeyboardButton("Back", callback_data="user_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")])
@@ -3110,10 +3248,12 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
                     await query.message.delete()
                 except Exception:
                     pass
-                await _send_text_with_optional_effect(
+                delivered_msg = await _send_text_with_optional_effect(
                     context.bot, user_id, text, delivered_kb,
                     message_effect_id=EFFECT_PARTY,
                 )
+                if getattr(delivered_msg, "message_id", None):
+                    await _pin_message_safe(context.bot, user_id, delivered_msg.message_id, disable_notification=True)
 
                 # Notify Admins
                 user_obj = await db.get_user(user_id)
@@ -3375,12 +3515,22 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
                 if new_mode == "1"
                 else f"{ce('success')} <b>OFF (Store is LIVE)</b>"
             )
-            await notify_admins(
+            if new_mode == "0":
+                prev_pins = await db.get_setting("maint_admin_pins", None)
+                if isinstance(prev_pins, list):
+                    for ref in prev_pins:
+                        if isinstance(ref, dict) and ref.get("chat_id") and ref.get("message_id"):
+                            await _unpin_message_safe(context.bot, int(ref["chat_id"]), int(ref["message_id"]))
+                    await db.set_setting("maint_admin_pins", [])
+            refs = await notify_admins(
                 context,
                 f"<blockquote><b>{ce('siren') if new_mode == '1' else ce('success')} MAINTENANCE UPDATED</b></blockquote>\n"
                 f"<b>New Status:</b> {status}\n"
                 f"<b>Changed By:</b> <code>{actor_tag}</code>",
+                pin=(new_mode == "1"),
             )
+            if new_mode == "1":
+                await db.set_setting("maint_admin_pins", refs)
             kb = await admin_menu_kb(user_id)
             header = await _admin_header_text()
             await safe_edit_text(update, context, header, kb)
@@ -3768,12 +3918,16 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
             has_vid = _is_valid_media(sv_url, sv_type)
             sv_caption = await db.get_setting("setup_video_caption", "Not set")
             cap_preview = html.escape(re.sub(r"<[^>]+>", "", str(sv_caption))[:120])
+            guide_link = await db.get_setting("how_to_video", "") or "Not Set"
+            dl_channel = await db.get_setting("global_channel_link", "") or "Not Set"
             text = (
-                f"<blockquote><b>{ce('rocket')} FIRST-START SETUP VIDEO</b></blockquote>\n\n"
+                f"<blockquote><b>{ce('rocket')} SETUP VIDEO &amp; GUIDE MANAGER</b></blockquote>\n\n"
                 f"<b>Video:</b> <code>{_media_label(sv_url, sv_type)}</code>\n"
                 f"<b>Auto-Send to New Users:</b> {'ON ' + ce('success') if sv_enabled else 'OFF ' + ce('fail')}\n"
+                f"<b>Guide / Channel Link:</b> <code>{html.escape(str(guide_link))}</code>\n"
+                f"<b>Download Channel:</b> <code>{html.escape(str(dl_channel))}</code>\n"
                 f"<b>Caption:</b> <i>{cap_preview}</i>\n\n"
-                f"<i>When a brand-new user sends /start for the first time, this video is sent automatically BEFORE the main menu!</i>"
+                f"<i>New users receive the Setup Video automatically (pinned) before the main menu!</i>"
             )
             await safe_edit_text(update, context, text, _setup_video_kb(has_vid, sv_enabled))
 
@@ -3859,6 +4013,7 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
                     [InlineKeyboardButton("Edit QR Image", callback_data="adm_set_qr", style="primary", icon_custom_emoji_id=EMOJIS["pencil"][1]),
                      InlineKeyboardButton("Edit Insult Msg", callback_data="adm_set_msg", style="primary", icon_custom_emoji_id=EMOJIS["pencil"][1])],
                     [InlineKeyboardButton("Start Media (Img/Vid/GIF)", callback_data="adm_start_media", style="success", icon_custom_emoji_id=EMOJIS["sparkle"][1])],
+                    [InlineKeyboardButton("Setup Guide & Channel Link", callback_data="adm_setup_video", style="success", icon_custom_emoji_id=EMOJIS["rocket"][1])],
                     [InlineKeyboardButton("Edit Download Channel", callback_data="adm_set_dl_link", style="primary", icon_custom_emoji_id=EMOJIS["link"][1])],
                     [InlineKeyboardButton("Back", callback_data="admin_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")],
                 ]
@@ -3889,27 +4044,15 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
         # ── Tickets ────────────────────────────────────────────────────────────
         elif data == "admin_tickets":
             await query.answer()
-            tkts = await db.get_open_tickets()
-            if not tkts:
-                await safe_edit_text(
-                    update, context,
-                    f"<blockquote>{ce('success')} No open support tickets.</blockquote>",
-                    back_kb("admin_main"),
-                )
-                return
-            t = tkts[0]
-            text = (
-                f"<blockquote><b>{ce('ticket')} OPEN TICKET #{t['id']}</b></blockquote>\n\n"
-                f"<b>User ID:</b> <code>{t['user_id']}</code>\n"
-                f"<b>Message:</b>\n<i>{html.escape(str(t['message'] or ''))}</i>\n"
-                f"{get_line(12)}"
-            )
-            buttons = [
-                [InlineKeyboardButton("Reply & Close", callback_data=f"adm_tkt_{t['id']}", style="success", icon_custom_emoji_id=EMOJIS["chat"][1])],
-                [InlineKeyboardButton("User Info", callback_data=f"adm_uinfo_{t['user_id']}", icon_custom_emoji_id=EMOJIS["search"][1])],
-                [InlineKeyboardButton("Back", callback_data="admin_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")],
-            ]
-            await safe_edit_text(update, context, text, InlineKeyboardMarkup(buttons))
+            await _render_admin_ticket_screen(update, context, page=0)
+
+        elif data.startswith("adm_tkts_"):
+            await query.answer()
+            try:
+                page = int(data.split("_")[2])
+            except (IndexError, ValueError):
+                page = 0
+            await _render_admin_ticket_screen(update, context, page=page)
 
     except Exception:
         logger.error(f"Error in handle_admin_callbacks: {traceback.format_exc()}")
@@ -4147,31 +4290,38 @@ async def prompt_ticket(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def receive_ticket(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.message.text
-    user_id = update.effective_user.id
-    t_id = await db.create_ticket(user_id, msg)
+    msg = (update.message.text or "").strip()
+    u = update.effective_user
+    user_id = u.id
+    t_id = await db.create_ticket(user_id, msg, source="bot")
     await update.message.reply_text(
-        f"<blockquote>{ce('success')} Ticket #{t_id} created successfully!</blockquote>",
+        f"<blockquote>{ce('success')} <b>Ticket #{t_id} Sent!</b></blockquote>\n\n"
+        f"<b>Your Message:</b>\n<blockquote>{html.escape(msg)}</blockquote>\n\n"
+        f"<i>Admin has been notified and will reply here soon.</i>",
         reply_markup=main_menu_kb(), parse_mode=ParseMode.HTML,
     )
-    for admin in ADMIN_IDS:
+    name, uname, uid, profile_url = _format_user_identity(None, fallback_user=u, user_id=user_id)
+    uname_display = f"@{html.escape(uname)}" if uname else "No username"
+    when_str = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    alert_text = (
+        f"<blockquote><b>{ce('ticket')} NEW SUPPORT TICKET #{t_id}</b>\n"
+        f"<b>Source:</b> Bot Chat · {when_str}</blockquote>\n\n"
+        f"<b>{ce('user')} From:</b> {html.escape(name)} ({uname_display})\n"
+        f"<b>ID:</b> <code>{uid}</code>\n\n"
+        f"<b>{ce('chat')} Message:</b>\n<blockquote>{html.escape(msg)}</blockquote>"
+    )
+    alert_kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("Reply & Close", callback_data=f"adm_tkt_{t_id}", icon_custom_emoji_id=EMOJIS["chat"][1], style="success")],
+        [
+            InlineKeyboardButton("View Profile", url=profile_url, icon_custom_emoji_id=EMOJIS["user"][1], style="primary"),
+            InlineKeyboardButton("User Info", callback_data=f"adm_uinfo_{uid}", icon_custom_emoji_id=EMOJIS["search"][1]),
+        ],
+        [InlineKeyboardButton("Copy ID", copy_text=CopyTextButton(text=str(uid)))],
+    ])
+    pins = await notify_admins(context, alert_text, reply_markup=alert_kb, pin=True)
+    if pins and hasattr(db, "save_ticket_admin_pins"):
         try:
-            safe_msg = html.escape(str(msg or ""))
-            u = update.effective_user
-            profile_url = f"https://t.me/{u.username}" if getattr(u, "username", None) else f"tg://user?id={user_id}"
-            await context.bot.send_message(
-                admin,
-                f"<blockquote><b>{ce('ticket')} NEW TICKET #{t_id}</b></blockquote>\n"
-                f"From: <code>{user_id}</code>\n\n<i>{safe_msg}</i>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=InlineKeyboardMarkup([
-                    [InlineKeyboardButton("Reply", callback_data=f"adm_tkt_{t_id}", icon_custom_emoji_id=EMOJIS["chat"][1], style="success")],
-                    [
-                        InlineKeyboardButton("View Profile", url=profile_url, icon_custom_emoji_id=EMOJIS["user"][1], style="primary"),
-                        InlineKeyboardButton("User Info", callback_data=f"adm_uinfo_{user_id}", icon_custom_emoji_id=EMOJIS["search"][1]),
-                    ],
-                ]),
-            )
+            await db.save_ticket_admin_pins(t_id, pins)
         except Exception:
             pass
     return ConversationHandler.END
@@ -4350,30 +4500,57 @@ async def prompt_ticket_reply(update: Update, context: ContextTypes.DEFAULT_TYPE
     await update.callback_query.answer()
     t_id = int(update.callback_query.data.split("_")[2])
     context.user_data["reply_tkt_id"] = t_id
-    await safe_edit_text(
-        update, context,
-        f"<blockquote><b>Type your reply for Ticket #{t_id} in chat:</b></blockquote>",
-        cancel_kb(),
-    )
+    tkt = await db.get_ticket(t_id) if hasattr(db, "get_ticket") else {}
+    header = f"<blockquote><b>{ce('ticket')} REPLY TO TICKET #{t_id}</b></blockquote>"
+    if tkt:
+        u_doc = await db.get_user(int(tkt["user_id"]))
+        name, uname, uid, _ = _format_user_identity(u_doc, user_id=int(tkt["user_id"]))
+        uname_disp = f"@{html.escape(uname)}" if uname else "No username"
+        header += (
+            f"\n<b>From:</b> {html.escape(name)} ({uname_disp}) · <code>{uid}</code>\n"
+            f"<b>Their Message:</b>\n<blockquote>{html.escape(str(tkt.get('message') or ''))}</blockquote>"
+        )
+    header += "\n\n<i>Type your reply below:</i>"
+    await safe_edit_text(update, context, header, cancel_kb())
     return WAIT_FOR_ADMIN_TICKET_REPLY
 
 
 async def receive_ticket_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    reply = update.message.text
+    reply = (update.message.text or "").strip()
     t_id = context.user_data["reply_tkt_id"]
-    u_id = await db.reply_ticket(t_id, reply)
+    admin_user = update.effective_user
+    tkt = await db.get_ticket(t_id) if hasattr(db, "get_ticket") else {}
+    u_id = await db.reply_ticket(t_id, reply, admin_id=admin_user.id)
+    if tkt and isinstance(tkt.get("admin_pins"), list):
+        for ref in tkt["admin_pins"]:
+            if isinstance(ref, dict) and ref.get("chat_id") and ref.get("message_id"):
+                await _unpin_message_safe(context.bot, int(ref["chat_id"]), int(ref["message_id"]))
+    u_doc = await db.get_user(u_id) if u_id else {}
+    name, uname, uid, _ = _format_user_identity(u_doc, user_id=u_id or 0)
     await update.message.reply_text(
-        f"<blockquote>{ce('success')} <b>Reply sent and ticket closed.</b></blockquote>",
-        reply_markup=await admin_menu_kb(update.effective_user.id), parse_mode=ParseMode.HTML,
+        f"<blockquote>{ce('success')} <b>Reply Sent &amp; Ticket #{t_id} Closed!</b></blockquote>\n"
+        f"<b>Sent To:</b> {html.escape(name)} ({'@' + html.escape(uname) if uname else f'ID {uid}'})",
+        reply_markup=await admin_menu_kb(admin_user.id), parse_mode=ParseMode.HTML,
     )
-    try:
-        await context.bot.send_message(
-            u_id,
-            f"<blockquote><b>{ce('ticket')} ADMIN REPLY FOR TICKET #{t_id}</b></blockquote>\n\n<i>{html.escape(str(reply or ''))}</i>",
-            parse_mode=ParseMode.HTML,
-        )
-    except Exception:
-        pass
+    if u_id:
+        orig_msg = html.escape(str((tkt or {}).get("message") or ""))
+        orig_block = f"<b>Your Message:</b>\n<blockquote>{orig_msg}</blockquote>\n\n" if orig_msg else ""
+        try:
+            sent_reply = await context.bot.send_message(
+                u_id,
+                f"<blockquote><b>{ce('ticket')} SUPPORT REPLY — TICKET #{t_id}</b></blockquote>\n\n"
+                f"{orig_block}"
+                f"<b>{ce('admin')} Admin Reply:</b>\n<blockquote>{html.escape(reply)}</blockquote>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("Open New Ticket", callback_data="user_ticket", icon_custom_emoji_id=EMOJIS["ticket"][1], style="primary")],
+                    [InlineKeyboardButton("Main Menu", callback_data="user_main", icon_custom_emoji_id=EMOJIS["store"][1])],
+                ]),
+            )
+            if getattr(sent_reply, "message_id", None):
+                await _pin_message_safe(context.bot, u_id, sent_reply.message_id, disable_notification=True)
+        except Exception:
+            pass
     return ConversationHandler.END
 
 
@@ -4908,19 +5085,34 @@ async def receive_edit_prod_desc(update: Update, context: ContextTypes.DEFAULT_T
 @user_access_required
 async def prompt_set_dl_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.callback_query.answer()
+    curr = await db.get_setting("global_channel_link", "") or "Not Set"
     await safe_edit_text(
         update, context,
-        f"<blockquote><b>{ce('link')} Send the new Download Channel Link:</b></blockquote>",
+        f"<blockquote><b>{ce('link')} EDIT DOWNLOAD CHANNEL LINK</b></blockquote>\n\n"
+        f"<b>Current:</b> <code>{html.escape(str(curr))}</code>\n\n"
+        f"Send a valid <code>https://</code> channel URL, or send <code>clear</code> to remove.",
         cancel_kb(),
     )
     return WAIT_FOR_PROD_LINK
 
 
 async def receive_set_dl_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await db.set_setting("global_channel_link", update.message.text.strip())
-    await db.log_admin_action(update.effective_user.id, "Changed Download Link", "Setting Updated")
+    raw = (update.message.text or "").strip()
+    if raw.lower() in ("clear", "remove", "none"):
+        await db.set_setting("global_channel_link", "")
+        msg = "Download Channel Link removed."
+    elif _is_valid_http_url(raw):
+        await db.set_setting("global_channel_link", raw)
+        msg = f"Download Channel Link updated!\n<code>{html.escape(raw)}</code>"
+    else:
+        await update.message.reply_text(
+            f"<blockquote>{ce('warning')} Send a valid <code>https://</code> URL (or <code>clear</code>).</blockquote>",
+            reply_markup=cancel_kb(), parse_mode=ParseMode.HTML,
+        )
+        return WAIT_FOR_PROD_LINK
+    await db.log_admin_action(update.effective_user.id, "Changed Download Link", raw[:100])
     await update.message.reply_text(
-        f"<blockquote>{ce('success')} <b>Download Channel Link Updated!</b></blockquote>",
+        f"<blockquote>{ce('success')} <b>{msg}</b></blockquote>",
         reply_markup=await admin_menu_kb(update.effective_user.id), parse_mode=ParseMode.HTML,
     )
     return ConversationHandler.END
@@ -5121,19 +5313,39 @@ async def receive_howto_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def prompt_edit_howto_vid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.callback_query.answer()
+    curr = await db.get_setting("how_to_video", "") or "Not Set"
     await safe_edit_text(
         update, context,
-        f"<blockquote><b>{ce('link')} Send the new HOW TO USE Video URL:</b></blockquote>",
+        f"<blockquote><b>{ce('link')} EDIT SETUP GUIDE / CHANNEL LINK</b></blockquote>\n\n"
+        f"<b>Current:</b> <code>{html.escape(str(curr))}</code>\n\n"
+        f"Send your tutorial video or channel link (<code>https://...</code>), or send <code>clear</code> to remove.",
         cancel_kb(),
     )
     return WAIT_FOR_HOW_TO_VIDEO
 
 
 async def receive_howto_vid(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await db.set_setting("how_to_video", update.message.text.strip())
+    raw = (update.message.text or "").strip()
+    if raw.lower() in ("clear", "remove", "none"):
+        await db.set_setting("how_to_video", "")
+        msg = "Setup Guide / Channel Link removed."
+    elif _is_valid_http_url(raw):
+        await db.set_setting("how_to_video", raw)
+        msg = f"Setup Guide / Channel Link updated!\n<code>{html.escape(raw)}</code>"
+    else:
+        await update.message.reply_text(
+            f"<blockquote>{ce('warning')} Send a valid <code>https://</code> URL (or <code>clear</code>).</blockquote>",
+            reply_markup=cancel_kb(), parse_mode=ParseMode.HTML,
+        )
+        return WAIT_FOR_HOW_TO_VIDEO
+    await db.log_admin_action(update.effective_user.id, "Updated Setup Guide Link", raw[:100])
+    sv_url = await db.get_setting("setup_video_url", None)
+    sv_type = await db.get_setting("setup_video_type", None)
+    sv_enabled = str(await db.get_setting("setup_video_enabled", "1")) != "0"
     await update.message.reply_text(
-        f"<blockquote>{ce('success')} <b>How To Use Video Link Updated Successfully!</b></blockquote>",
-        reply_markup=await admin_menu_kb(update.effective_user.id), parse_mode=ParseMode.HTML,
+        f"<blockquote>{ce('success')} <b>{msg}</b></blockquote>",
+        reply_markup=_setup_video_kb(_is_valid_media(sv_url, sv_type), sv_enabled),
+        parse_mode=ParseMode.HTML,
     )
     return ConversationHandler.END
 

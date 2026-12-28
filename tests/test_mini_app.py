@@ -319,6 +319,7 @@ class MiniAppHttpTests(unittest.TestCase):
         self.assertEqual(boot["brand_name"], "Test Hack Store")
         self.assertEqual(boot["stats"]["products"], 2)
         self.assertEqual(boot["stats"]["available_keys"], 2)
+        self.assertEqual(boot["mini_app_url"], "https://t.me/IRFAN_PANEL_STORE_BOT/app")
 
         code, _, body = self._req("GET", "/api/products?category=root")
         self.assertEqual(code, 200)
@@ -370,9 +371,13 @@ class MiniAppHttpTests(unittest.TestCase):
         code, _, _ = self._req("POST", "/api/promo/redeem", body={"code": "WELCOME50"}, init_data=ravi_auth)
         self.assertEqual(code, 400)
 
-        code, _, body = self._req("POST", "/api/ticket", body={"message": "Need help with setup"}, init_data=ravi_auth)
-        self.assertEqual(code, 200)
-        self.assertEqual(json.loads(body)["ticket_id"], 1)
+        with patch.object(mini_app_api, "_notify_admins_ticket_sync") as mock_alert:
+            code, _, body = self._req("POST", "/api/ticket", body={"message": "Need help with setup"}, init_data=ravi_auth)
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(body)["ticket_id"], 1)
+            # Give daemon thread a tiny moment to invoke alert helper
+            time.sleep(0.05)
+            mock_alert.assert_called_once()
 
     def test_payment_verify_razorpay_mock_prevents_replay(self):
         ravi_auth = make_init_data(self.token, {"id": 1001, "first_name": "Ravi"})
@@ -475,6 +480,47 @@ class MiniAppHttpTests(unittest.TestCase):
             self.assertIn(prime_eid, manifest)
             self.assertEqual(manifest[prime_eid]["format"], "tgs")
             self.assertNotIn("9999999999999999999", manifest)
+
+    def test_setup_video_kb_includes_guide_channel_editors(self):
+        kb = bot._setup_video_kb(True, True).inline_keyboard
+        callbacks = [btn.callback_data for row in kb for btn in row if btn.callback_data]
+        self.assertIn("adm_edit_howto_vid", callbacks)
+        self.assertIn("adm_set_dl_link", callbacks)
+        self.assertIn("adm_edit_howto_text", callbacks)
+
+    def test_admin_ticket_screen_and_pin_helpers(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        fake_db = types.SimpleNamespace(
+            get_open_tickets=AsyncMock(return_value=[
+                {"id": 10, "user_id": 1001, "message": "Key issue", "source": "mini_app", "created_at": "2026-12-28T11:00:00"},
+                {"id": 11, "user_id": 1002, "message": "Payment help", "source": "bot", "created_at": "2026-12-28T11:05:00"},
+            ]),
+            get_user=AsyncMock(return_value={"user_id": 1001, "first_name": "Ravi", "username": "ravi_dev"}),
+        )
+        upd = types.SimpleNamespace(callback_query=types.SimpleNamespace(message=types.SimpleNamespace(chat_id=1)))
+        ctx = types.SimpleNamespace(bot=types.SimpleNamespace(pin_chat_message=AsyncMock()))
+        with patch.object(bot, "db", fake_db), patch.object(bot, "safe_edit_text", new_callable=AsyncMock) as edit:
+            asyncio.run(bot._render_admin_ticket_screen(upd, ctx, page=0))
+        text = edit.await_args.args[2]
+        markup = edit.await_args.args[3]
+        self.assertIn("Ravi", text)
+        self.assertIn("@ravi_dev", text)
+        self.assertIn("1001", text)
+        self.assertIn("Mini App", text)
+        self.assertIn("(1/2)", text)
+        cbs = [b.callback_data for row in markup.inline_keyboard for b in row if b.callback_data]
+        self.assertIn("adm_tkt_10", cbs)
+        self.assertIn("adm_tkts_1", cbs)
+        # Copy ID button must stay plain (no custom emoji icon)
+        copy_btns = [b for row in markup.inline_keyboard for b in row if getattr(b, "copy_text", None)]
+        self.assertEqual(len(copy_btns), 1)
+        self.assertIsNone(copy_btns[0].icon_custom_emoji_id)
+
+        ok = asyncio.run(bot._pin_message_safe(ctx.bot, 1001, 555))
+        self.assertTrue(ok)
+        ctx.bot.pin_chat_message.assert_awaited_once_with(chat_id=1001, message_id=555, disable_notification=True)
 
 
 if __name__ == "__main__":
