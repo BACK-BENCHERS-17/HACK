@@ -44,6 +44,8 @@
     bcastJob: null,
     bcastTimer: null,
     loading: false,
+    loadedTabs: {},
+    stockMode: "manual",
     host: null,
   };
 
@@ -85,8 +87,11 @@
       </div>`;
   }
 
-  async function loadSubtab(tab) {
-    adm.loading = true;
+  async function loadSubtab(tab, { silent = false } = {}) {
+    if (!silent) {
+      adm.loading = true;
+      rerender();
+    }
     try {
       if (tab === "overview") {
         const res = await api("/api/admin/overview");
@@ -133,6 +138,7 @@
         adm.settings = res.settings || {};
         adm.isSuper = Boolean(res.is_super_admin);
       }
+      adm.loadedTabs[tab] = true;
     } catch (err) {
       toast(err.message || "Could not load admin data.", "error");
     } finally {
@@ -242,37 +248,68 @@
 
   function renderStock() {
     const planOptions = [];
+    const apiPlanOptions = [];
     adm.products.forEach((p) => {
       p.plans.forEach((pl) => {
+        const base = `${p.name} — ${pl.duration} (${fmtInr(pl.price_paise)}) · ${pl.stock} left`;
         planOptions.push({
           id: pl.id,
-          label: `${p.name} — ${pl.duration} (${fmtInr(pl.price_paise)}) · ${pl.stock} left${pl.api_enabled ? " · Auto API" : ""}`,
+          label: `${base}${pl.api_enabled ? ` · API #${pl.api_product_id}` : ""}`,
         });
+        if (pl.api_enabled && pl.api_product_id) {
+          apiPlanOptions.push({
+            id: pl.id,
+            api_id: pl.api_product_id,
+            label: `${p.name} — ${pl.duration} · API #${pl.api_product_id}`,
+          });
+        }
       });
     });
+    const mode = adm.stockMode || "manual";
     return `
-      <div class="card">
-        <h3 class="card-title">Bulk Add Keys</h3>
-        ${planOptions.length ? `
-          <label class="adm-lbl" for="adm-stock-plan">Select Plan</label>
-          <select id="adm-stock-plan" class="field-input" style="margin-bottom:10px;">
-            ${planOptions.map((o) => `<option value="${o.id}">${esc(o.label)}</option>`).join("")}
-          </select>
-          <label class="adm-lbl" for="adm-stock-keys">Keys (one per line)</label>
-          <textarea id="adm-stock-keys" class="field-textarea" style="min-height:130px;font-family:var(--mono);font-size:12.5px;" placeholder="KEY-XXXX-1111&#10;KEY-XXXX-2222&#10;KEY-XXXX-3333"></textarea>
-          <button class="btn btn-primary btn-block" style="margin-top:10px;" data-adm-add-keys="1" type="button">Add Keys to Stock</button>
-        ` : `<p class="muted" style="margin:0;">Create a panel and plan first in Products.</p>`}
+      <div class="chips-row" style="margin-bottom:10px;">
+        <button class="chip-btn ${mode === "manual" ? "active" : ""}" data-adm-stock-mode="manual" type="button">Manual Keys</button>
+        <button class="chip-btn ${mode === "api" ? "active" : ""}" data-adm-stock-mode="api" type="button">Direct API Gen</button>
       </div>
 
+      ${mode === "manual" ? `
+        <div class="card">
+          <h3 class="card-title">Add Manual Keys</h3>
+          ${planOptions.length ? `
+            <label class="adm-lbl" for="adm-stock-plan">Select Plan</label>
+            <select id="adm-stock-plan" class="field-input" style="margin-bottom:10px;">
+              ${planOptions.map((o) => `<option value="${o.id}">${esc(o.label)}</option>`).join("")}
+            </select>
+            <label class="adm-lbl" for="adm-stock-keys">Keys (one per line)</label>
+            <textarea id="adm-stock-keys" class="field-textarea" style="min-height:115px;font-family:var(--mono);font-size:12.5px;" placeholder="KEY-XXXX-1111&#10;KEY-XXXX-2222&#10;KEY-XXXX-3333"></textarea>
+            <button class="btn btn-primary btn-block" style="margin-top:10px;" data-adm-add-keys="1" type="button">Add Keys to Stock</button>
+          ` : `<p class="muted" style="margin:0;">Create a panel and plan first in Products.</p>`}
+        </div>` : `
+        <div class="card">
+          <h3 class="card-title">Direct Generate from Auto Key API</h3>
+          ${apiPlanOptions.length ? `
+            <label class="adm-lbl" for="adm-gen-plan">API-Linked Plan</label>
+            <select id="adm-gen-plan" class="field-input" style="margin-bottom:9px;">
+              ${apiPlanOptions.map((o) => `<option value="${o.id}">${esc(o.label)}</option>`).join("")}
+            </select>
+            <label class="adm-lbl" for="adm-gen-qty">Quantity (1 – 10)</label>
+            <input id="adm-gen-qty" class="field-input" type="number" min="1" max="10" value="1" style="margin-bottom:10px;" />
+            <button class="btn btn-primary btn-block" data-adm-gen-keys="1" type="button">Generate &amp; Save to Stock</button>
+          ` : `<p class="muted" style="margin:0;">No plan linked to Auto API yet. Open <strong>Products → Plans</strong> to link an API product using the live search picker.</p>`}
+        </div>`}
+
       <div class="card">
-        <h3 class="card-title">Current Stock Summary</h3>
+        <h3 class="card-title">Manage Stock &amp; Delete Keys</h3>
         ${adm.products.length ? adm.products.map((p) => `
           <div class="adm-stock-group">
-            <div style="font-weight:700;font-size:14px;margin-bottom:4px;">${esc(p.name)} <span class="muted">(${esc(catLabel(p.type))})</span></div>
+            <div style="font-weight:700;font-size:14px;margin-bottom:5px;">${esc(p.name)} <span class="muted">(${esc(catLabel(p.type))})</span></div>
             ${p.plans.length ? p.plans.map((pl) => `
-              <div class="adm-row-between" style="padding:4px 0;font-size:13px;">
-                <span>${esc(pl.duration)} · ${esc(fmtInr(pl.price_paise))} ${pl.api_enabled ? `<span class="badge badge-in" style="margin-left:4px;">API #${esc(pl.api_product_id)}</span>` : ""}</span>
-                <span class="badge ${pl.stock > 0 ? "badge-in" : (pl.api_enabled ? "badge-soft" : "badge-out")}">${pl.stock} ready · ${pl.sold} sold</span>
+              <div class="adm-row-between" style="padding:5px 0;font-size:13px;gap:8px;">
+                <div style="min-width:0;flex:1;">
+                  <div><strong>${esc(pl.duration)}</strong> · ${esc(fmtInr(pl.price_paise))} ${pl.api_enabled ? `<span class="badge badge-in" style="margin-left:4px;">API #${esc(pl.api_product_id)}</span>` : ""}</div>
+                  <div class="muted" style="font-size:11.5px;">${pl.stock} ready · ${pl.sold} sold</div>
+                </div>
+                <button class="btn btn-secondary btn-sm" data-adm-manage-keys="${pl.id}" data-plan-label="${esc(p.name + " · " + pl.duration)}" type="button">Keys</button>
               </div>`).join("") : `<div class="muted" style="font-size:12.5px;">No plans added.</div>`}
           </div>`).join("") : `<p class="muted" style="margin:0;">No products yet.</p>`}
       </div>`;
@@ -330,8 +367,10 @@
             ${filtered.length ? filtered.map((it) => `
               <div class="adm-log-row">
                 <div style="min-width:0;flex:1;">
-                  <div style="font-size:13.5px;font-weight:600;">#${esc(it.id)} · ${esc(it.name || it.product_name || "Product")}</div>
-                  <div class="muted" style="font-size:12px;">${esc(it.duration || it.validity || "")} · $${esc(it.price || "0")} · <span style="color:${it.in_stock === false ? "var(--danger)" : "var(--success)"};">${it.in_stock === false ? "Out" : "In Stock"}</span></div>
+                  <div style="font-size:13.5px;font-weight:700;">${esc(it.name || it.product_name || "Product")}</div>
+                  <div class="muted" style="font-size:12px;margin-top:2px;">
+                    <code>#${esc(it.id)}</code> · ${esc(it.duration || it.validity || "Duration N/A")} · <strong>$${esc(it.price || "0")}</strong> · Stock: <span style="color:${it.in_stock === false ? "var(--danger)" : "var(--success)"};">${esc(it.stock || (it.in_stock === false ? "Out" : "In Stock"))}</span>${it.category ? ` · ${esc(it.category)}` : ""}
+                  </div>
                 </div>
                 <button class="btn btn-secondary btn-sm" data-adm-copy-api-id="${esc(it.id)}" type="button">Copy ID</button>
               </div>`).join("") : `<p class="muted" style="margin:8px 0;">No matching products.</p>`}
@@ -537,7 +576,12 @@
   function renderAdminView() {
     let body = "";
     if (adm.loading) {
-      body = `<div class="card"><p class="muted" style="margin:0;">Loading…</p></div>`;
+      body = `
+        <div class="skel-list" style="margin-top:4px;">
+          <div class="skeleton skel-row"></div>
+          <div class="skeleton skel-row"></div>
+          <div class="skeleton skel-row"></div>
+        </div>`;
     } else if (adm.subtab === "overview") body = renderOverview();
     else if (adm.subtab === "products") body = renderProducts();
     else if (adm.subtab === "stock") body = renderStock();
@@ -612,8 +656,8 @@
         dropEl.innerHTML = shown.map((it) => `
           <button class="api-ac-item" type="button" data-pick-id="${esc(it.id)}" data-pick-name="${esc(it.name || "")}" data-pick-dur="${esc(it.duration || "")}" data-pick-price="${esc(it.price || "")}">
             <div class="api-ac-main">
-              <strong>#${esc(it.id)} · ${esc(it.name || "Product")}</strong>
-              <span class="api-ac-meta">${esc(it.duration || "")}${it.price ? ` · $${esc(it.price)}` : ""}</span>
+              <strong>${esc(it.name || "Product")}</strong>
+              <span class="api-ac-meta">#${esc(it.id)} · ${esc(it.duration || "Duration N/A")}${it.price ? ` · $${esc(it.price)}` : ""}${it.stock ? ` · Stock: ${esc(it.stock)}` : ""}${it.category ? ` · ${esc(it.category)}` : ""}</span>
             </div>
             <span class="badge ${it.in_stock === false ? "badge-out" : "badge-in"}">${it.in_stock === false ? "Out" : "Ready"}</span>
           </button>`).join("");
@@ -923,6 +967,60 @@
     } catch (err) { toast(err.message, "error"); }
   }
 
+  async function openManageKeysSheet(planId, label) {
+    h().openSheet({
+      title: `Keys · ${label}`,
+      bodyHtml: `<div class="skel-list"><div class="skeleton skel-row"></div><div class="skeleton skel-row"></div></div>`,
+    });
+    try {
+      const res = await api(`/api/admin/plans/${planId}/keys?status=unsold`);
+      const items = res.items || [];
+      h().openSheet({
+        title: `Keys · ${label}`,
+        bodyHtml: `
+          <div class="adm-row-between" style="margin-bottom:10px;">
+            <span class="muted"><strong>${res.unsold_count}</strong> ready · ${res.sold_count} sold</span>
+            ${res.unsold_count > 0 ? `<button class="btn btn-danger btn-sm" id="mk-clear-btn" type="button">Clear Unsold</button>` : ""}
+          </div>
+          ${items.length ? items.map((k) => `
+            <div class="adm-log-row">
+              <code style="font-size:12px;word-break:break-all;flex:1;">${esc(k.key_value)}</code>
+              <button class="btn btn-secondary btn-sm" data-mk-copy="${esc(k.key_value)}" type="button">Copy</button>
+              <button class="btn btn-danger btn-sm" data-mk-del="${k.id}" type="button">Del</button>
+            </div>`).join("") : `<div class="empty-state" style="padding:18px 8px;"><p>No unsold keys in stock.</p></div>`}`,
+      });
+      const clr = document.getElementById("mk-clear-btn");
+      if (clr) clr.onclick = async () => {
+        if (!(await h().confirmAction(`Delete ALL ${res.unsold_count} unsold keys for ${label}?`))) return;
+        try {
+          const cr = await api(`/api/admin/plans/${planId}/keys/clear`, { method: "POST", body: {} });
+          toast(`Cleared ${cr.removed} unsold keys.`, "success");
+          await loadSubtab("stock", { silent: true }); rerender();
+          if (h().refreshStore) h().refreshStore();
+          openManageKeysSheet(planId, label);
+        } catch (err) { toast(err.message, "error"); }
+      };
+      document.querySelectorAll("[data-mk-copy]").forEach((b) => {
+        b.onclick = () => h().copyText(b.dataset.mkCopy, "Key copied", b);
+      });
+      document.querySelectorAll("[data-mk-del]").forEach((b) => {
+        b.onclick = async () => {
+          b.disabled = true;
+          try {
+            await api(`/api/admin/keys/${b.dataset.mkDel}`, { method: "DELETE" });
+            haptic("success");
+            toast("Key deleted.", "success");
+            await loadSubtab("stock", { silent: true }); rerender();
+            if (h().refreshStore) h().refreshStore();
+            openManageKeysSheet(planId, label);
+          } catch (err) { toast(err.message, "error"); b.disabled = false; }
+        };
+      });
+    } catch (err) {
+      h().openSheet({ title: `Keys · ${label}`, bodyHtml: `<p class="muted">${esc(err.message)}</p>` });
+    }
+  }
+
   async function handleExportBackup() {
     try {
       const me = h().getMe();
@@ -950,9 +1048,52 @@
 
     if (t.dataset.admSub) {
       haptic("light");
-      adm.subtab = t.dataset.admSub;
-      await loadSubtab(adm.subtab);
+      const next = t.dataset.admSub;
+      adm.subtab = next;
+      // Instant feedback: render cached data immediately (stale-while-revalidate) or skeleton!
+      if (adm.loadedTabs[next]) {
+        rerender();
+        loadSubtab(next, { silent: true }).then(() => {
+          if (adm.subtab === next) rerender();
+        });
+      } else {
+        await loadSubtab(next);
+        if (adm.subtab === next) rerender();
+      }
+      return;
+    }
+    if (t.dataset.admStockMode) {
+      haptic("light");
+      adm.stockMode = t.dataset.admStockMode;
       rerender();
+      return;
+    }
+    if (t.dataset.admManageKeys) {
+      const plId = Number(t.dataset.admManageKeys);
+      const lbl = t.dataset.planLabel || `Plan #${plId}`;
+      return openManageKeysSheet(plId, lbl);
+    }
+    if (t.dataset.admGenKeys) {
+      const planId = Number((document.getElementById("adm-gen-plan") || {}).value || 0);
+      const qty = Math.max(1, Math.min(10, Number((document.getElementById("adm-gen-qty") || {}).value || 1)));
+      t.disabled = true;
+      const oldTxt = t.textContent;
+      t.innerHTML = `<span class="spin"></span> Generating…`;
+      try {
+        const res = await api(`/api/admin/plans/${planId}/keys/generate`, {
+          method: "POST",
+          body: { quantity: qty, save_to_stock: true },
+        });
+        haptic("success");
+        toast(`Generated ${res.keys.length} & saved ${res.added} keys!`, "success");
+        await loadSubtab("stock", { silent: true }); rerender();
+        if (h().refreshStore) h().refreshStore();
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        t.disabled = false;
+        t.textContent = oldTxt;
+      }
       return;
     }
     if (t.dataset.admRefresh) {
@@ -1221,7 +1362,12 @@
     },
     async open(subtab = "overview") {
       adm.subtab = subtab || "overview";
-      await loadSubtab(adm.subtab);
+      if (adm.loadedTabs[adm.subtab]) {
+        rerender();
+        await loadSubtab(adm.subtab, { silent: true });
+      } else {
+        await loadSubtab(adm.subtab);
+      }
       rerender();
     },
     render() {

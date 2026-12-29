@@ -835,6 +835,117 @@ def handle_admin_request(
             })
             return True
 
+        # ── 4b. List / Delete / Clear / Direct API Generate Keys ────────
+        m_plan_keys = re.match(r"^/api/admin/plans/(\d+)/keys$", raw_path)
+        if m_plan_keys and method in ("GET", "HEAD"):
+            pl_id = int(m_plan_keys.group(1))
+            st = str((params.get("status") or ["unsold"])[0]).lower()
+            q: Dict[str, Any] = {"plan_id": pl_id}
+            if st == "unsold":
+                q["is_sold"] = 0
+            elif st == "sold":
+                q["is_sold"] = 1
+            items = []
+            for k in mongo_db.keys.find(q).sort("_id", DESCENDING).limit(150):
+                items.append({
+                    "id": int(k.get("_id") or 0),
+                    "key_value": str(k.get("key_value") or ""),
+                    "is_sold": int(k.get("is_sold") or 0) == 1,
+                    "sold_to": k.get("sold_to"),
+                    "source": str(k.get("source") or "manual"),
+                    "purchase_date": str(k.get("purchase_date") or ""),
+                    "expiry_date": str(k.get("expiry_date") or ""),
+                })
+            unsold_cnt = int(mongo_db.keys.count_documents({"plan_id": pl_id, "is_sold": 0}))
+            sold_cnt = int(mongo_db.keys.count_documents({"plan_id": pl_id, "is_sold": 1}))
+            _json_response(handler, 200, {
+                "ok": True,
+                "plan_id": pl_id,
+                "unsold_count": unsold_cnt,
+                "sold_count": sold_cnt,
+                "items": items,
+            })
+            return True
+
+        m_del_key = re.match(r"^/api/admin/keys/(\d+)$", raw_path)
+        if m_del_key and method == "DELETE":
+            kid = int(m_del_key.group(1))
+            doc = mongo_db.keys.find_one({"_id": kid})
+            if not doc:
+                _json_response(handler, 404, {"ok": False, "error": "Key not found."})
+                return True
+            if int(doc.get("is_sold") or 0) == 1 and not is_super:
+                _json_response(handler, 403, {"ok": False, "error": "Only Super Admin can delete sold keys."})
+                return True
+            mongo_db.keys.delete_one({"_id": kid})
+            _log_admin(mongo_db, uid, "Deleted key", f"Key #{kid} (plan #{doc.get('plan_id')})")
+            _json_response(handler, 200, {"ok": True, "deleted_id": kid})
+            return True
+
+        m_clear_keys = re.match(r"^/api/admin/plans/(\d+)/keys/clear$", raw_path)
+        if m_clear_keys and method == "POST":
+            pl_id = int(m_clear_keys.group(1))
+            res = mongo_db.keys.delete_many({"plan_id": pl_id, "is_sold": 0})
+            removed = int(getattr(res, "deleted_count", 0))
+            _log_admin(mongo_db, uid, "Cleared unsold keys", f"Plan #{pl_id}: -{removed}")
+            _json_response(handler, 200, {"ok": True, "removed": removed})
+            return True
+
+        m_gen_keys = re.match(r"^/api/admin/plans/(\d+)/keys/generate$", raw_path)
+        if m_gen_keys and method == "POST":
+            pl_id = int(m_gen_keys.group(1))
+            plan = mongo_db.plans.find_one({"_id": pl_id})
+            if not plan:
+                _json_response(handler, 404, {"ok": False, "error": "Plan not found."})
+                return True
+            body = _read_admin_json(handler) or {}
+            api_pid = str(body.get("api_product_id") or plan.get("api_product_id") or "").strip()
+            if not api_pid:
+                _json_response(handler, 400, {"ok": False, "error": "Link an API Product ID to this plan first."})
+                return True
+            try:
+                qty = max(1, min(10, int(body.get("quantity") or 1)))
+            except (TypeError, ValueError):
+                qty = 1
+            save_to_stock = bool(body.get("save_to_stock", True))
+            base_url, api_key, err = _panel_api_creds(mongo_db, bot_token)
+            if not api_key:
+                _json_response(handler, 400, {"ok": False, "error": err or "Panel API key not configured."})
+                return True
+            try:
+                keys = panel_api_client.generate_keys(base_url, api_key, api_pid, quantity=qty)
+            except panel_api_client.PanelAPIError as exc:
+                _json_response(handler, 502, {"ok": False, "error": str(exc)})
+                return True
+            added = 0
+            if save_to_stock:
+                for k in keys:
+                    try:
+                        kid = _next_seq(mongo_db, "keys")
+                        mongo_db.keys.insert_one({
+                            "_id": kid,
+                            "plan_id": pl_id,
+                            "key_value": k,
+                            "is_sold": 0,
+                            "sold_to": None,
+                            "purchase_date": None,
+                            "expiry_date": None,
+                            "source": "panel_api_stock",
+                            "api_product_id": api_pid,
+                        })
+                        added += 1
+                    except DuplicateKeyError:
+                        pass
+            avail = int(mongo_db.keys.count_documents({"plan_id": pl_id, "is_sold": 0}))
+            _log_admin(mongo_db, uid, "Direct API generated keys", f"Plan #{pl_id} API #{api_pid}: {len(keys)} gen ({added} saved)")
+            _json_response(handler, 200, {
+                "ok": True,
+                "keys": keys,
+                "added": added,
+                "available": avail,
+            })
+            return True
+
         # ── 5. Auto Key API (AnixMods) ──────────────────────────────────
         if raw_path == "/api/admin/panel-api" and method in ("GET", "HEAD"):
             base_url, api_key, err = _panel_api_creds(mongo_db, bot_token)
@@ -896,7 +1007,7 @@ def handle_admin_request(
                 _json_response(handler, 400, {"ok": False, "error": err or "Panel API key not configured."})
                 return True
             try:
-                bal = panel_api_client.fetch_balance(base_url, api_key)
+                bal = panel_api_client.fetch_balance(base_url, api_key, use_cache=False)
                 _json_response(handler, 200, {"ok": True, "balance": bal, "base_url": base_url})
             except panel_api_client.PanelAPIError as exc:
                 _json_response(handler, 502, {"ok": False, "error": str(exc)})

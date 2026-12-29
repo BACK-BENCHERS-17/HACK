@@ -498,7 +498,7 @@ def _warm_custom_emoji_batch(emoji_ids: List[str], bot_token: str) -> Dict[str, 
             return eid, asset[0]
 
         found: Set[str] = set()
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             for eid, fmt in pool.map(_worker, stickers):
                 if eid:
                     found.add(eid)

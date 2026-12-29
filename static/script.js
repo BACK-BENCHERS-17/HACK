@@ -1585,7 +1585,7 @@
       const nextTab = target.dataset.tab;
       setActiveTab(nextTab);
       if (nextTab === "admin" && window.HackStoreAdmin) {
-        await window.HackStoreAdmin.open("overview");
+        window.HackStoreAdmin.open("overview");
       }
       return;
     }
@@ -1597,8 +1597,16 @@
     if (target.dataset.catJump) {
       haptic("light");
       state.category = target.dataset.catJump;
-      await loadProducts();
-      return setActiveTab("store");
+      // Instant 0ms local filter so tapping feels immediate!
+      if (state.allProducts.length) {
+        const c = state.category;
+        state.products = c === "all"
+          ? state.allProducts.slice()
+          : state.allProducts.filter((p) => p.type === c || p.type === "both");
+      }
+      setActiveTab("store");
+      loadProducts().then(() => { if (state.tab === "store") render(); }).catch(() => {});
+      return;
     }
     if (target.dataset.stockCat) {
       haptic("light");
@@ -1617,8 +1625,19 @@
     if (target.dataset.catFilter) {
       haptic("light");
       state.category = target.dataset.catFilter;
-      await loadProducts();
-      return render();
+      // Instant 0ms local filter first, then sync fresh data silently
+      if (state.allProducts.length) {
+        const c = state.category;
+        const q = state.search.trim().toLowerCase();
+        state.products = state.allProducts.filter((p) => {
+          const catOk = c === "all" || p.type === c || p.type === "both";
+          const qOk = !q || p.name.toLowerCase().includes(q) || (p.description_text || "").toLowerCase().includes(q);
+          return catOk && qOk;
+        });
+      }
+      render();
+      loadProducts().then(() => { if (state.tab === "store") render(); }).catch(() => {});
+      return;
     }
     if (target.dataset.selectPlan) {
       if (target.dataset.out === "1") return;

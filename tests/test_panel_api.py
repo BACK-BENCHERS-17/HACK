@@ -20,6 +20,9 @@ def _fake_resp(status: int, payload: dict):
 
 
 class PanelAPIClientTests(unittest.TestCase):
+    def setUp(self):
+        panel_api_client.clear_caches()
+
     def test_generate_keys_never_sends_price_and_uses_bearer_auth(self):
         captured = {}
 
@@ -30,7 +33,9 @@ class PanelAPIClientTests(unittest.TestCase):
             captured["json"] = json
             return _fake_resp(200, {"data": {"keys": ["ANIX-KEY-12345"]}})
 
-        with patch.object(panel_api_client.requests, "request", side_effect=fake_request):
+        fake_sess = MagicMock()
+        fake_sess.request.side_effect = fake_request
+        with patch.object(panel_api_client, "_get_session", return_value=fake_sess):
             keys = panel_api_client.generate_keys(
                 "https://anixmodspanel.lol/", "sp_sk_test_secret", "1738770227", 1
             )
@@ -46,30 +51,38 @@ class PanelAPIClientTests(unittest.TestCase):
         with self.assertRaises(panel_api_client.PanelAPIError):
             panel_api_client.fetch_balance("http://insecure.local", "key12345678")
 
-        with patch.object(panel_api_client.requests, "request", return_value=_fake_resp(401, {})):
+        fake_sess = MagicMock()
+        fake_sess.request.return_value = _fake_resp(401, {})
+        with patch.object(panel_api_client, "_get_session", return_value=fake_sess):
             with self.assertRaises(panel_api_client.PanelAuthError):
                 panel_api_client.fetch_balance("https://anixmodspanel.lol", "badkey")
 
-        with patch.object(
-            panel_api_client.requests,
-            "request",
-            return_value=_fake_resp(402, {"error": {"code": "LOW_FUNDS", "message": "Insufficient balance"}}),
-        ):
+        fake_sess2 = MagicMock()
+        fake_sess2.request.return_value = _fake_resp(402, {"error": {"code": "LOW_FUNDS", "message": "Insufficient balance"}})
+        with patch.object(panel_api_client, "_get_session", return_value=fake_sess2):
             with self.assertRaises(panel_api_client.PanelInsufficientBalanceError):
                 panel_api_client.generate_keys("https://anixmodspanel.lol", "sp_sk_ok", 1001, 1)
 
     def test_fetch_catalog_normalizes_items(self):
         payload = {
             "data": [
-                {"product_id": 1738770227, "name": "ABCD MODAPK", "validity": "12 Hours", "price": "0.40", "in_stock": True},
-                {"id": 99, "title": "Old Panel", "duration": "7 Days", "price": "2.00", "stock": 0},
+                {"product_id": 1738770227, "name": "ABCD MODAPK", "validity": "12 Hours", "price": "0.40", "in_stock": True, "category": "Non-Root"},
+                {"id": 99, "title": "Old Panel", "duration_days": 7, "price": "2.00", "stock": 0},
             ]
         }
-        with patch.object(panel_api_client.requests, "request", return_value=_fake_resp(200, payload)):
-            items = panel_api_client.fetch_catalog("https://anixmodspanel.lol", "sp_sk_ok")
+        fake_sess = MagicMock()
+        fake_sess.request.return_value = _fake_resp(200, payload)
+        with patch.object(panel_api_client, "_get_session", return_value=fake_sess):
+            items = panel_api_client.fetch_catalog("https://anixmodspanel.lol", "sp_sk_ok", use_cache=True)
+            cached_items = panel_api_client.fetch_catalog("https://anixmodspanel.lol", "sp_sk_ok", use_cache=True)
         self.assertEqual(len(items), 2)
+        self.assertEqual(len(cached_items), 2)
+        self.assertEqual(fake_sess.request.call_count, 1)  # served from TTL cache!
         self.assertEqual(items[0]["id"], "1738770227")
+        self.assertEqual(items[0]["duration"], "12 Hours")
+        self.assertEqual(items[0]["category"], "Non-Root")
         self.assertTrue(items[0]["in_stock"])
+        self.assertEqual(items[1]["duration"], "7 Days")
         self.assertFalse(items[1]["in_stock"])
 
 

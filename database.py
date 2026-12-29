@@ -33,9 +33,11 @@ class DatabaseManager:
         self.client = MongoClient(
             MONGO_URI,
             minPoolSize=2,
-            maxPoolSize=100,
+            maxPoolSize=30,
             maxIdleTimeMS=45000,
             serverSelectionTimeoutMS=5000,
+            connectTimeoutMS=5000,
+            socketTimeoutMS=10000,
             retryWrites=True,
         )
         self.db = self.client[MONGO_DB_NAME]
@@ -748,6 +750,29 @@ class DatabaseManager:
 
     async def get_available_key_count(self, plan_id: int) -> int:
         return await asyncio.to_thread(self.db.keys.count_documents, {"plan_id": int(plan_id), "is_sold": 0})
+
+    async def get_plan_keys(self, plan_id: int, status: str = "unsold", limit: int = 40) -> List[dict]:
+        def _op():
+            q: Dict[str, Any] = {"plan_id": int(plan_id)}
+            st = str(status or "unsold").lower()
+            if st == "unsold":
+                q["is_sold"] = 0
+            elif st == "sold":
+                q["is_sold"] = 1
+            return self._wrap_many(self.db.keys.find(q).sort("_id", DESCENDING).limit(max(1, min(200, int(limit)))))
+        return await asyncio.to_thread(_op)
+
+    async def delete_key(self, key_id: int) -> bool:
+        def _op():
+            res = self.db.keys.delete_one({"_id": int(key_id), "is_sold": 0})
+            return bool(getattr(res, "deleted_count", 0) == 1)
+        return await asyncio.to_thread(_op)
+
+    async def clear_unsold_keys(self, plan_id: int) -> int:
+        def _op():
+            res = self.db.keys.delete_many({"plan_id": int(plan_id), "is_sold": 0})
+            return int(getattr(res, "deleted_count", 0))
+        return await asyncio.to_thread(_op)
 
     async def purchase_key_automated(self, user_id: int, plan_id: int) -> Tuple[bool, str, dict]:
         if plan_id is None:

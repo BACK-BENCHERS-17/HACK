@@ -109,7 +109,10 @@ class MiniAppAdminAPITests(unittest.TestCase):
             if not hasattr(col, "delete_many"):
                 def _make_dm(c):
                     def _dm(query):
+                        import types
+                        before = len(c.docs)
                         c.docs = [d for d in c.docs if not _match_query(d, query)]
+                        return types.SimpleNamespace(deleted_count=before - len(c.docs))
                     return _dm
                 col.delete_many = _make_dm(col)
 
@@ -306,6 +309,48 @@ class MiniAppAdminAPITests(unittest.TestCase):
             self.assertTrue(r2["cached"])
             self.assertEqual(r2["items"][0]["name"], "ABCD MODAPK")
             self.assertEqual(mock_cat.call_count, 1)
+
+    def test_key_list_delete_clear_and_direct_api_generate(self):
+        st, p_res = _call(self.db, "POST", "/api/admin/products", SUPER_ADMIN_ID, body={"name": "PANEL X", "type": "root"})
+        self.assertEqual(st, 201)
+        pid = p_res["product"]["id"]
+        st, pl_res = _call(self.db, "POST", f"/api/admin/products/{pid}/plans", SUPER_ADMIN_ID, body={
+            "duration": "12 Hours", "price_rupees": 39, "api_product_id": "1738770227",
+        })
+        self.assertEqual(st, 201)
+        pl_id = pl_res["plan_id"]
+
+        # Add manual keys
+        st, _ = _call(self.db, "POST", "/api/admin/keys/bulk", SUPER_ADMIN_ID, body={"plan_id": pl_id, "keys": "M-1\nM-2\nM-3"})
+        self.assertEqual(st, 200)
+
+        # List keys & delete single key
+        st, listed = _call(self.db, "GET", f"/api/admin/plans/{pl_id}/keys?status=unsold", SUPER_ADMIN_ID)
+        self.assertEqual(st, 200)
+        self.assertEqual(listed["unsold_count"], 3)
+        del_id = listed["items"][0]["id"]
+        st, _ = _call(self.db, "DELETE", f"/api/admin/keys/{del_id}", SUPER_ADMIN_ID)
+        self.assertEqual(st, 200)
+        st, listed2 = _call(self.db, "GET", f"/api/admin/plans/{pl_id}/keys?status=unsold", SUPER_ADMIN_ID)
+        self.assertEqual(listed2["unsold_count"], 2)
+
+        # Clear remaining unsold keys
+        st, clr = _call(self.db, "POST", f"/api/admin/plans/{pl_id}/keys/clear", SUPER_ADMIN_ID, body={})
+        self.assertEqual(st, 200)
+        self.assertEqual(clr["removed"], 2)
+
+        # Direct API generate saves into stock
+        with patch("panel_api_client.fetch_balance", return_value="10.00"), \
+             patch("panel_api_client.generate_keys", return_value=["API-KEY-9001", "API-KEY-9002"]):
+            _call(self.db, "POST", "/api/admin/panel-api", SUPER_ADMIN_ID, body={
+                "base_url": "https://anixmodspanel.lol", "api_key": "sp_sk_live_gen_test",
+            })
+            st, gen = _call(self.db, "POST", f"/api/admin/plans/{pl_id}/keys/generate", SUPER_ADMIN_ID, body={
+                "quantity": 2, "save_to_stock": True,
+            })
+        self.assertEqual(st, 200)
+        self.assertEqual(gen["added"], 2)
+        self.assertEqual(gen["available"], 2)
 
 
 if __name__ == "__main__":

@@ -439,19 +439,21 @@ def _panel_api_menu_kb(has_key: bool) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-async def _render_panel_api_screen(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = ""):
+async def _render_panel_api_screen(update: Update, context: ContextTypes.DEFAULT_TYPE, note: str = "", force_balance: bool = False):
     cfg = await _panel_api_settings()
     has_key = bool(cfg["api_key"]) and not cfg["error"]
     bal_line = "<i>Not connected</i>"
     if has_key:
         try:
-            bal = await asyncio.to_thread(panel_api_client.fetch_balance, cfg["base_url"], cfg["api_key"])
+            bal = await asyncio.to_thread(
+                panel_api_client.fetch_balance, cfg["base_url"], cfg["api_key"], use_cache=not force_balance
+            )
             bal_line = f"<code>${html.escape(str(bal))}</code>"
         except Exception as exc:
             bal_line = f"<i>Check failed ({html.escape(type(exc).__name__)})</i>"
     elif cfg["error"]:
         bal_line = f"<i>{html.escape(cfg['error'])}</i>"
-    note_block = f"\n\n{ce('info') if 'info' in EMOJIS else ce('sparkle')} <i>{html.escape(note)}</i>" if note else ""
+    note_block = f"\n\n{ce('sparkle')} <i>{html.escape(note)}</i>" if note else ""
     text = (
         f"<blockquote><b>{ce('rocket')} AUTO KEY API (RESELLER)</b></blockquote>\n\n"
         f"<b>Status:</b> {'Connected ' + ce('success') if has_key else 'Not Connected ' + ce('fail')}\n"
@@ -469,6 +471,7 @@ async def _render_api_catalog_picker(
     *,
     page: int = 0,
     link_plan_id: int | None = None,
+    force_refresh: bool = False,
 ):
     cfg = await _panel_api_settings()
     if cfg["error"] or not cfg["api_key"]:
@@ -479,7 +482,9 @@ async def _render_api_catalog_picker(
         )
         return
     try:
-        items = await asyncio.to_thread(panel_api_client.fetch_catalog, cfg["base_url"], cfg["api_key"])
+        items = await asyncio.to_thread(
+            panel_api_client.fetch_catalog, cfg["base_url"], cfg["api_key"], use_cache=not force_refresh
+        )
     except Exception as exc:
         await safe_edit_text(
             update, context,
@@ -501,24 +506,29 @@ async def _render_api_catalog_picker(
     chunk = items[page * per_page:(page + 1) * per_page]
 
     lines = [
-        f"<blockquote><b>{ce('bag')} API CATALOG ({page + 1}/{total_pages})</b></blockquote>\n"
+        f"<blockquote><b>{ce('bag')} API CATALOG ({page + 1}/{total_pages}) · {len(items)} items</b></blockquote>\n"
     ]
     buttons = []
     for it in chunk:
         st_icon = ce("success") if it["in_stock"] else ce("fail")
-        dur = f" · {it['duration']}" if it["duration"] else ""
-        price = f" · ${it['price']}" if it["price"] else ""
-        lines.append(f"{st_icon} <code>#{html.escape(it['id'])}</code> <b>{html.escape(it['name'][:38])}</b>{html.escape(dur + price)}")
+        dur_txt = it.get("duration") or "Duration N/A"
+        price_txt = f"${it['price']}" if it.get("price") else "Price N/A"
+        stock_txt = it.get("stock") or ("In Stock" if it["in_stock"] else "Out")
+        cat_txt = f" · {it['category']}" if it.get("category") else ""
+        lines.append(
+            f"{st_icon} <b>{html.escape(it['name'][:44])}</b>\n"
+            f"   <code>#{html.escape(it['id'])} · {html.escape(dur_txt)} · {html.escape(price_txt)} · Stock: {html.escape(stock_txt)}{html.escape(cat_txt)}</code>"
+        )
         if link_plan_id is not None:
-            btn_lbl = f"#{it['id']} · {it['name'][:22]}" + (f" (${it['price']})" if it["price"] else "")
+            btn_lbl = f"{it['name'][:18]} · {dur_txt[:10]} · {price_txt}"
             buttons.append([InlineKeyboardButton(
-                btn_lbl,
+                btn_lbl[:60],
                 callback_data=f"adm_set_plan_api_{link_plan_id}_{it['id']}",
                 style="success" if it["in_stock"] else "danger",
             )])
 
+    prefix = f"adm_pick_api_{link_plan_id}" if link_plan_id is not None else "adm_panel_api_cat"
     if total_pages > 1:
-        prefix = f"adm_pick_api_{link_plan_id}" if link_plan_id is not None else "adm_panel_api_cat"
         nav = []
         if page > 0:
             nav.append(InlineKeyboardButton("Prev", callback_data=f"{prefix}_{page - 1}", icon_custom_emoji_id=EMOJIS["left"][1]))
@@ -527,6 +537,7 @@ async def _render_api_catalog_picker(
             nav.append(InlineKeyboardButton("Next", callback_data=f"{prefix}_{page + 1}", icon_custom_emoji_id=EMOJIS["right"][1]))
         buttons.append(nav)
 
+    buttons.append([InlineKeyboardButton("Refresh Catalog", callback_data=f"{prefix}_{page}_r", icon_custom_emoji_id=EMOJIS["refresh"][1], style="primary")])
     back_cb = f"adm_link_api_{link_plan_id}" if link_plan_id is not None else "adm_panel_api"
     buttons.append([InlineKeyboardButton("Back", callback_data=back_cb, icon_custom_emoji_id=EMOJIS["back"][1], style="danger")])
     await safe_edit_text(update, context, "\n".join(lines), InlineKeyboardMarkup(buttons))
@@ -630,7 +641,7 @@ class PollingLeaseLost(TelegramError):
 class PollingLease:
     """One expiring Mongo document per bot ID coordinates updated instances."""
 
-    def __init__(self, collection, bot_id, ttl_seconds=90):
+    def __init__(self, collection, bot_id, ttl_seconds=120):
         self.collection = collection
         self.key = f"telegram-poller:{bot_id}"
         self.owner = uuid.uuid4().hex
@@ -655,12 +666,20 @@ class PollingLease:
 
     def renew(self):
         now = datetime.now(timezone.utc)
-        with mongo_timeout(5):
-            result = self.collection.update_one(
-                {"_id": self.key, "owner": self.owner, "expires_at": {"$gt": now}},
-                {"$set": {"expires_at": now + self.ttl}},
-            )
-        return result.matched_count == 1
+        last_err = None
+        for attempt in range(2):
+            try:
+                with mongo_timeout(5):
+                    result = self.collection.update_one(
+                        {"_id": self.key, "owner": self.owner, "expires_at": {"$gt": now}},
+                        {"$set": {"expires_at": now + self.ttl}},
+                    )
+                return result.matched_count == 1
+            except PyMongoError as exc:
+                last_err = exc
+                if attempt == 0:
+                    time.sleep(0.6)
+        raise last_err
 
     def release(self):
         with mongo_timeout(5):
@@ -674,11 +693,11 @@ class SinglePollerBot(ExtBot):
 
     def __init__(self, token, polling_lease, **kwargs):
         kwargs.setdefault("request", HTTPXRequest(
-            connection_pool_size=256,
-            read_timeout=15.0,
-            write_timeout=15.0,
-            connect_timeout=10.0,
-            pool_timeout=10.0,
+            connection_pool_size=64,
+            read_timeout=12.0,
+            write_timeout=12.0,
+            connect_timeout=8.0,
+            pool_timeout=8.0,
         ))
         kwargs.setdefault("get_updates_request", HTTPXRequest(
             connection_pool_size=4,
@@ -4058,15 +4077,18 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
 
         elif data == "adm_panel_api" or data == "adm_panel_api_bal":
             await query.answer("Checking API balance…" if data == "adm_panel_api_bal" else None)
-            await _render_panel_api_screen(update, context)
+            await _render_panel_api_screen(update, context, force_balance=(data == "adm_panel_api_bal"))
 
         elif data.startswith("adm_panel_api_cat_"):
             await query.answer("Loading API catalog…")
-            page = int(data.split("_")[4])
-            await _render_api_catalog_picker(update, context, page=page, link_plan_id=None)
+            parts = data.split("_")
+            page = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+            force_r = len(parts) > 5 and parts[5] == "r"
+            await _render_api_catalog_picker(update, context, page=page, link_plan_id=None, force_refresh=force_r)
 
         elif data == "adm_clear_panel_api":
             await db.set_setting("panel_api_credentials", None)
+            panel_api_client.clear_caches()
             await db.log_admin_action(user_id, "Removed Panel API Key", "Cleared")
             await query.answer("API key removed!")
             await _render_panel_api_screen(update, context, "API key cleared.")
@@ -4103,8 +4125,9 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
             await query.answer("Loading API catalog…")
             parts = data.split("_")
             pl_id = int(parts[3])
-            page = int(parts[4]) if len(parts) > 4 else 0
-            await _render_api_catalog_picker(update, context, page=page, link_plan_id=pl_id)
+            page = int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0
+            force_r = len(parts) > 5 and parts[5] == "r"
+            await _render_api_catalog_picker(update, context, page=page, link_plan_id=pl_id, force_refresh=force_r)
 
         elif data.startswith("adm_set_plan_api_"):
             parts = data.split("_")
@@ -4164,11 +4187,11 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
                 back_kb(f"adm_plans_{prod_id}"),
             )
 
-        # ── Keys ───────────────────────────────────────────────────────────────
+        # ── Keys (Manual + Direct API + View/Delete) ──────────────────────────
         elif data == "admin_keys":
             await query.answer()
             prods = await db.get_active_products()
-            text = f"<blockquote><b>{ce('key')} MANAGE KEYS</b></blockquote>\nSelect a product to add bulk keys."
+            text = f"<blockquote><b>{ce('key')} MANAGE KEYS</b></blockquote>\nSelect a panel to add, view, delete, or auto-generate keys."
             buttons = [[InlineKeyboardButton(p["name"], callback_data=f"adm_kprod_{p['id']}", icon_custom_emoji_id=EMOJIS["bag"][1], style="primary")] for p in prods]
             buttons.append([InlineKeyboardButton("Back", callback_data="admin_main", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")])
             await safe_edit_text(update, context, text, InlineKeyboardMarkup(buttons))
@@ -4177,10 +4200,144 @@ async def handle_admin_callbacks(update: Update, context: ContextTypes.DEFAULT_T
             await query.answer()
             p_id = int(data.split("_")[2])
             plans = await db.get_plans(p_id)
-            text = f"<blockquote><b>{ce('key')} SELECT PLAN TO ADD KEYS</b></blockquote>"
-            buttons = [[InlineKeyboardButton(pl["duration"], callback_data=f"adm_kplan_{pl['id']}", icon_custom_emoji_id=EMOJIS["key"][1], style="primary")] for pl in plans]
+            text = f"<blockquote><b>{ce('key')} SELECT PLAN</b></blockquote>\n<i>Tap any plan to add manual keys, delete keys, or generate directly via API.</i>"
+            buttons = []
+            for pl in plans:
+                cnt = await db.get_available_key_count(pl["id"])
+                api_tag = " · API" if (pl.get("api_enabled") and pl.get("api_product_id")) else ""
+                buttons.append([InlineKeyboardButton(
+                    f"{pl['duration']} ({cnt} left{api_tag})",
+                    callback_data=f"adm_kview_{pl['id']}",
+                    icon_custom_emoji_id=EMOJIS["key"][1],
+                    style="primary",
+                )])
             buttons.append([InlineKeyboardButton("Back", callback_data="admin_keys", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")])
             await safe_edit_text(update, context, text, InlineKeyboardMarkup(buttons))
+
+        elif data.startswith("adm_kview_"):
+            await query.answer()
+            pl_id = int(data.split("_")[2])
+            plan = await db.get_plan(pl_id)
+            if not plan:
+                await query.answer("Plan not found.", show_alert=True)
+                return
+            cnt = await db.get_available_key_count(pl_id)
+            has_api = bool(plan.get("api_enabled") and plan.get("api_product_id"))
+            text = (
+                f"<blockquote><b>{ce('key')} PLAN KEYS HUB</b></blockquote>\n\n"
+                f"<b>Panel:</b> {html.escape(str(plan.get('product_name', '')))}\n"
+                f"<b>Plan:</b> {html.escape(str(plan.get('duration', '')))}\n"
+                f"<b>Manual Stock:</b> <code>{cnt} ready</code>\n"
+                f"<b>Auto API:</b> " + (f"<code>#{html.escape(str(plan.get('api_product_id')))}</code> {ce('success')}" if has_api else "<i>Not linked</i>")
+            )
+            btns = [
+                [InlineKeyboardButton("Add Manual Keys", callback_data=f"adm_kplan_{pl_id}", icon_custom_emoji_id=EMOJIS["plus"][1], style="success")],
+                [InlineKeyboardButton(f"View / Delete Keys ({cnt})", callback_data=f"adm_klist_{pl_id}_0", icon_custom_emoji_id=EMOJIS["search"][1], style="primary")],
+                [InlineKeyboardButton("Link / Change Auto API", callback_data=f"adm_link_api_{pl_id}", icon_custom_emoji_id=EMOJIS["link"][1], style="primary")],
+            ]
+            if has_api:
+                btns.append([InlineKeyboardButton("Direct Gen 1 Key (API)", callback_data=f"adm_kgen_{pl_id}", icon_custom_emoji_id=EMOJIS["rocket"][1], style="success")])
+            if cnt > 0:
+                btns.append([InlineKeyboardButton("Clear All Unsold Keys", callback_data=f"adm_kclr_{pl_id}", icon_custom_emoji_id=EMOJIS["fail"][1], style="danger")])
+            btns.append([InlineKeyboardButton("Back", callback_data=f"adm_kprod_{plan['product_id']}", icon_custom_emoji_id=EMOJIS["back"][1], style="danger")])
+            await safe_edit_text(update, context, text, InlineKeyboardMarkup(btns))
+
+        elif data.startswith("adm_klist_"):
+            await query.answer()
+            parts = data.split("_")
+            pl_id = int(parts[2])
+            page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+            keys = await db.get_plan_keys(pl_id, status="unsold", limit=100)
+            per_page = 6
+            total_pages = max(1, (len(keys) + per_page - 1) // per_page)
+            page = max(0, min(page, total_pages - 1))
+            chunk = keys[page * per_page:(page + 1) * per_page]
+            lines = [f"<blockquote><b>{ce('key')} UNSOLD KEYS ({len(keys)}) · {page + 1}/{total_pages}</b></blockquote>"]
+            btns = []
+            if not chunk:
+                lines.append("\n<i>No unsold keys in stock.</i>")
+            for k in chunk:
+                kid = k.get("id") or k.get("_id")
+                kv = str(k.get("key_value") or "")
+                short_kv = kv[:18] + ("…" if len(kv) > 18 else "")
+                lines.append(f"• <code>{html.escape(kv)}</code>")
+                btns.append([InlineKeyboardButton(f"Delete: {short_kv}", callback_data=f"adm_kdel_{kid}_{pl_id}_{page}", icon_custom_emoji_id=EMOJIS["fail"][1], style="danger")])
+            if total_pages > 1:
+                nav = []
+                if page > 0:
+                    nav.append(InlineKeyboardButton("Prev", callback_data=f"adm_klist_{pl_id}_{page - 1}"))
+                nav.append(InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data=f"adm_klist_{pl_id}_{page}"))
+                if page < total_pages - 1:
+                    nav.append(InlineKeyboardButton("Next", callback_data=f"adm_klist_{pl_id}_{page + 1}"))
+                btns.append(nav)
+            btns.append([InlineKeyboardButton("Back", callback_data=f"adm_kview_{pl_id}", icon_custom_emoji_id=EMOJIS["back"][1], style="primary")])
+            await safe_edit_text(update, context, "\n".join(lines), InlineKeyboardMarkup(btns))
+
+        elif data.startswith("adm_kdel_"):
+            parts = data.split("_")
+            kid, pl_id, page = int(parts[2]), int(parts[3]), int(parts[4]) if len(parts) > 4 else 0
+            ok = await db.delete_key(kid)
+            await db.log_admin_action(user_id, "Deleted unsold key", f"Key #{kid} plan #{pl_id}")
+            await query.answer("Key deleted!" if ok else "Already sold or removed.")
+            keys = await db.get_plan_keys(pl_id, status="unsold", limit=100)
+            per_page = 6
+            total_pages = max(1, (len(keys) + per_page - 1) // per_page)
+            page = max(0, min(page, total_pages - 1))
+            chunk = keys[page * per_page:(page + 1) * per_page]
+            lines = [f"<blockquote><b>{ce('key')} UNSOLD KEYS ({len(keys)}) · {page + 1}/{total_pages}</b></blockquote>"]
+            btns = []
+            if not chunk:
+                lines.append("\n<i>No unsold keys left.</i>")
+            for k in chunk:
+                k_id = k.get("id") or k.get("_id")
+                kv = str(k.get("key_value") or "")
+                btns.append([InlineKeyboardButton(f"Delete: {kv[:18]}", callback_data=f"adm_kdel_{k_id}_{pl_id}_{page}", icon_custom_emoji_id=EMOJIS["fail"][1], style="danger")])
+            btns.append([InlineKeyboardButton("Back", callback_data=f"adm_kview_{pl_id}", icon_custom_emoji_id=EMOJIS["back"][1], style="primary")])
+            await safe_edit_text(update, context, "\n".join(lines), InlineKeyboardMarkup(btns))
+
+        elif data.startswith("adm_kclr_"):
+            pl_id = int(data.split("_")[2])
+            removed = await db.clear_unsold_keys(pl_id)
+            await db.log_admin_action(user_id, "Cleared unsold keys", f"Plan #{pl_id}: -{removed}")
+            await query.answer(f"Cleared {removed} unsold keys!", show_alert=True)
+            await safe_edit_text(
+                update, context,
+                f"<blockquote>{ce('success')} Cleared <b>{removed}</b> unsold keys from Plan #{pl_id}.</blockquote>",
+                back_kb(f"adm_kview_{pl_id}"),
+            )
+
+        elif data.startswith("adm_kgen_"):
+            pl_id = int(data.split("_")[2])
+            plan = await db.get_plan(pl_id)
+            cfg = await _panel_api_settings()
+            if not plan or not plan.get("api_product_id"):
+                await query.answer("Link an API product first.", show_alert=True)
+                return
+            if cfg["error"] or not cfg["api_key"]:
+                await query.answer("Connect Panel API key first.", show_alert=True)
+                return
+            await query.answer("Generating key from API…")
+            try:
+                gen = await asyncio.to_thread(panel_api_client.generate_keys, cfg["base_url"], cfg["api_key"], plan["api_product_id"], 1)
+                added = await db.add_keys(pl_id, gen)
+                await db.log_admin_action(user_id, "Direct API gen key", f"Plan #{pl_id} +{added}")
+                kv = gen[0]
+                await safe_edit_text(
+                    update, context,
+                    f"<blockquote>{ce('success')} <b>Generated &amp; Added to Stock!</b></blockquote>\n\n"
+                    f"<b>Key:</b> <code>{html.escape(kv)}</code>\n"
+                    f"<b>Plan:</b> {html.escape(str(plan.get('duration', '')))}",
+                    InlineKeyboardMarkup([
+                        [InlineKeyboardButton("Copy Key", copy_text=CopyTextButton(text=kv))],
+                        [InlineKeyboardButton("Back to Keys Hub", callback_data=f"adm_kview_{pl_id}", icon_custom_emoji_id=EMOJIS["back"][1], style="primary")],
+                    ]),
+                )
+            except Exception as exc:
+                await safe_edit_text(
+                    update, context,
+                    f"<blockquote>{ce('fail')} API Generate failed: {html.escape(str(exc))}</blockquote>",
+                    back_kb(f"adm_kview_{pl_id}"),
+                )
 
         # ── Promos ─────────────────────────────────────────────────────────────
         elif data == "admin_promos":
@@ -6857,11 +7014,11 @@ def main(polling_lease=None):
     )
     if polling_lease is None:
         main_request = HTTPXRequest(
-            connection_pool_size=256,
-            read_timeout=15.0,
-            write_timeout=15.0,
-            connect_timeout=10.0,
-            pool_timeout=10.0,
+            connection_pool_size=64,
+            read_timeout=12.0,
+            write_timeout=12.0,
+            connect_timeout=8.0,
+            pool_timeout=8.0,
         )
         poll_request = HTTPXRequest(
             connection_pool_size=4,
