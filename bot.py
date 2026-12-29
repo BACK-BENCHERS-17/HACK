@@ -1069,6 +1069,41 @@ async def _send_invisible_link_preview(
     )
 
 
+def _strip_custom_emoji_tags(text: str) -> str:
+    return re.sub(r"<tg-emoji\b[^>]*>(.*?)</tg-emoji>", r"\1", str(text or ""), flags=re.I | re.S)
+
+
+def _strip_html_plain(text: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", _strip_custom_emoji_tags(text)))
+
+
+def _strip_button_extras(reply_markup):
+    """Return a copy of InlineKeyboardMarkup without icon_custom_emoji_id/style/bad URLs."""
+    if not isinstance(reply_markup, InlineKeyboardMarkup):
+        return reply_markup
+    rows = []
+    for row in reply_markup.inline_keyboard:
+        new_row = []
+        for btn in row:
+            kw = {"text": btn.text}
+            if getattr(btn, "callback_data", None):
+                kw["callback_data"] = btn.callback_data
+            elif getattr(btn, "url", None) and _is_valid_http_url(btn.url):
+                kw["url"] = btn.url
+            elif getattr(btn, "copy_text", None):
+                kw["copy_text"] = btn.copy_text
+            elif getattr(btn, "web_app", None):
+                kw["web_app"] = btn.web_app
+            elif getattr(btn, "switch_inline_query", None) is not None:
+                kw["switch_inline_query"] = btn.switch_inline_query
+            else:
+                kw["callback_data"] = "ignore"
+            new_row.append(InlineKeyboardButton(**kw))
+        if new_row:
+            rows.append(new_row)
+    return InlineKeyboardMarkup(rows)
+
+
 async def _send_text_with_optional_effect(
     bot_client, chat_id, text, reply_markup=None,
     *, message_effect_id=None, link_preview_options=None, **kwargs,
@@ -1086,8 +1121,26 @@ async def _send_text_with_optional_effect(
             )
         except BadRequest as exc:
             if not _is_effect_error(exc):
-                raise
-    return await bot_client.send_message(chat_id=chat_id, text=text, **send_kwargs)
+                # Fall through to progressive safe fallbacks below
+                logger.warning("send_message with effect failed (%s); retrying cleanly.", exc)
+    try:
+        return await bot_client.send_message(chat_id=chat_id, text=text, **send_kwargs)
+    except BadRequest as exc:
+        low = str(exc).lower()
+        logger.warning("send_message HTML/markup rejected (%s); trying safe fallback.", exc)
+        # Retry 1: strip custom emoji tags & button icons/styles
+        clean_markup = _strip_button_extras(reply_markup) if reply_markup is not None else None
+        fallback_kw = {k: v for k, v in send_kwargs.items() if k not in ("reply_markup", "link_preview_options")}
+        if clean_markup is not None:
+            fallback_kw["reply_markup"] = clean_markup
+        if link_preview_options is not None and "url" not in low:
+            fallback_kw["link_preview_options"] = link_preview_options
+        try:
+            return await bot_client.send_message(chat_id=chat_id, text=_strip_custom_emoji_tags(text), **fallback_kw)
+        except BadRequest:
+            # Retry 2: plain text without HTML parse_mode (guarantees message ALWAYS delivers!)
+            plain_kw = {k: v for k, v in fallback_kw.items() if k != "parse_mode"}
+            return await bot_client.send_message(chat_id=chat_id, text=_strip_html_plain(text) or "Info", **plain_kw)
 
 
 async def _send_media_message(
@@ -1233,8 +1286,8 @@ def _build_product_card(prod: dict, plans: list, stock_map: dict, global_dl_link
     safe_prod_name = html.escape(str(prod.get("name", "Panel")))
     em_id = prod.get("emoji_id")
     em_fb = prod.get("emoji_fallback")
-    if em_id:
-        title_icon = f'<tg-emoji emoji-id="{html.escape(str(em_id))}">{html.escape(str(em_fb or "✨"))}</tg-emoji>'
+    if em_id and re.fullmatch(r"\d{5,24}", str(em_id).strip()):
+        title_icon = f'<tg-emoji emoji-id="{html.escape(str(em_id).strip())}">{html.escape(str(em_fb or "✨"))}</tg-emoji>'
     elif em_fb:
         title_icon = html.escape(str(em_fb))
     else:
@@ -2223,11 +2276,12 @@ async def safe_edit_text(update: Update, context: ContextTypes.DEFAULT_TYPE,
     )
     try:
         if has_media:
-            await msg.delete()
-            await context.bot.send_message(
-                chat_id=msg.chat_id, text=text,
-                reply_markup=reply_markup, parse_mode=ParseMode.HTML, **kwargs,
-            )
+            # Send new message FIRST so user NEVER loses the screen if Telegram rejects an edit
+            await _send_text_with_optional_effect(context.bot, msg.chat_id, text, reply_markup, **kwargs)
+            try:
+                await msg.delete()
+            except Exception:
+                pass
         else:
             await query.edit_message_text(
                 text=text, reply_markup=reply_markup, parse_mode=ParseMode.HTML, **kwargs,
@@ -2237,10 +2291,7 @@ async def safe_edit_text(update: Update, context: ContextTypes.DEFAULT_TYPE,
         if "message is not modified" in str(e).lower():
             return
         try:
-            await context.bot.send_message(
-                chat_id=msg.chat_id, text=text,
-                reply_markup=reply_markup, parse_mode=ParseMode.HTML, **kwargs,
-            )
+            await _send_text_with_optional_effect(context.bot, msg.chat_id, text, reply_markup, **kwargs)
         except Exception as ex:
             logger.error(f"Failed fallback in safe_edit_text: {ex}")
 
@@ -2342,11 +2393,7 @@ async def safe_edit_screen(
                 await _send_invisible_link_preview(context.bot, msg.chat_id, m_url, text, reply_markup, **kwargs)
                 return
 
-    # 4. Incompatible transition (text -> file media) or caption > 1024: replace cleanly
-    try:
-        await msg.delete()
-    except Exception:
-        pass
+    # 4. Incompatible transition (text -> file media) or caption > 1024: send FIRST, delete old AFTER!
     await _send_media_message(
         context.bot,
         msg.chat_id,
@@ -2357,6 +2404,10 @@ async def safe_edit_screen(
         header_text=header_text,
         **kwargs,
     )
+    try:
+        await msg.delete()
+    except Exception:
+        pass
 
 
 # ==============================================================================
@@ -2671,7 +2722,11 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
 
         elif data.startswith("buy_prod_"):
             await query.answer()
-            prod_id = int(data.split("_")[2])
+            try:
+                prod_id = int(data.split("_")[2])
+            except (IndexError, ValueError):
+                await safe_edit_text(update, context, f"<blockquote>{ce('fail')} Invalid panel.</blockquote>", back_kb("user_buy_hack"))
+                return
             prod = await db.get_product(prod_id)
             if not prod:
                 await safe_edit_text(
@@ -2709,7 +2764,11 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
             )
 
         elif data.startswith("prod_demo_"):
-            prod_id = int(data.split("_")[2])
+            try:
+                prod_id = int(data.split("_")[2])
+            except (IndexError, ValueError):
+                await query.answer("Invalid panel.", show_alert=True)
+                return
             prod = await db.get_product(prod_id)
             if not prod:
                 await query.answer("Panel not found.", show_alert=True)
@@ -2745,8 +2804,15 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
 
         elif data.startswith("buy_plan_"):
             await query.answer()
-            plan_id = int(data.split("_")[2])
+            try:
+                plan_id = int(data.split("_")[2])
+            except (IndexError, ValueError):
+                await safe_edit_text(update, context, f"<blockquote>{ce('fail')} Invalid plan.</blockquote>", back_kb("user_buy_hack"))
+                return
             plan = await db.get_plan(plan_id)
+            if not plan or "price" not in plan:
+                await safe_edit_text(update, context, f"<blockquote>{ce('fail')} This plan is no longer available.</blockquote>", back_kb("user_buy_hack"))
+                return
 
             # Check for reseller discount
             original_price = plan['price']
@@ -2785,8 +2851,15 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
         # ── Generate QR (PaymentManager SDK preferred, microservice fallback) ──
         elif data.startswith("gen_qr_"):
             await query.answer("Generating QR…")
-            plan_id = int(data.split("_")[2])
+            try:
+                plan_id = int(data.split("_")[2])
+            except (IndexError, ValueError):
+                await safe_edit_text(update, context, f"<blockquote>{ce('fail')} Invalid plan.</blockquote>", back_kb("user_buy_hack"))
+                return
             plan = await db.get_plan(plan_id)
+            if not plan or "price" not in plan:
+                await safe_edit_text(update, context, f"<blockquote>{ce('fail')} This plan is no longer available.</blockquote>", back_kb("user_buy_hack"))
+                return
 
             # Check for reseller discount. Keep the payable amount in paise as
             # an integer through the order and database layers.
@@ -3538,8 +3611,15 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
 
         # ── Pay via Balance ────────────────────────────────────────────────────
         elif data.startswith("pay_bal_"):
-            plan_id = int(data.split("_")[2])
+            try:
+                plan_id = int(data.split("_")[2])
+            except (IndexError, ValueError):
+                await query.answer("Invalid plan.", show_alert=True)
+                return
             plan = await db.get_plan(plan_id)
+            if not plan or "price" not in plan:
+                await query.answer("This plan is no longer available.", show_alert=True)
+                return
             user_data = await db.get_user(user_id)
             
             # Recalculate price for security
@@ -3636,6 +3716,10 @@ async def handle_user_callbacks(update: Update, context: ContextTypes.DEFAULT_TY
 
     except Exception:
         logger.error(f"Error in user callbacks: {traceback.format_exc()}")
+        try:
+            await query.answer("Temporary issue — please tap again.", show_alert=True)
+        except Exception:
+            pass
 
 
 # ==============================================================================
@@ -7213,6 +7297,14 @@ def main(polling_lease=None):
     app.add_handler(user_conv)
 
     # ── Callback routers ──────────────────────────────────────────────────────
+    async def _handle_ignore_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if update.callback_query:
+            try:
+                await update.callback_query.answer("Currently unavailable / out of stock.", show_alert=False)
+            except Exception:
+                pass
+
+    app.add_handler(CallbackQueryHandler(_handle_ignore_cb, pattern="^ignore$"))
     app.add_handler(CallbackQueryHandler(
         handle_user_callbacks,
         pattern="^(user_|buy_|prod_demo_|gen_qr_|verify_pay_|confirm_buy_|add_f_|kp_|pay_bal_)",

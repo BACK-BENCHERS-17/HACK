@@ -729,7 +729,7 @@ class NewUserViewProfileAndBotApiTests(unittest.IsolatedAsyncioTestCase):
             "prod_demo_|",
             "buy_cat_ios",
             "buy_cat_pc",
-            ".concurrent_updates(64)",
+            ".concurrent_updates(16)",
         ):
             self.assertIn(token, src)
         self.assertEqual(src.count('elif data == "admin_resellers":'), 1)

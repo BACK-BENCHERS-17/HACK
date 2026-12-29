@@ -85,6 +85,35 @@ class PanelAPIClientTests(unittest.TestCase):
         self.assertEqual(items[1]["duration"], "7 Days")
         self.assertFalse(items[1]["in_stock"])
 
+    def test_buy_prod_invalid_emoji_and_missing_plan_guards(self):
+        # Non-numeric emoji_id must NOT emit an invalid <tg-emoji> tag
+        text, kb = bot._build_product_card(
+            {"id": 1, "name": "TEST PANEL", "type": "nonroot", "description": "Hello", "emoji_id": "BAD_ID", "emoji_fallback": "🔥"},
+            [{"id": 10, "duration": "1 Day", "price": 4900}],
+            {10: 2},
+            "",
+            "buy_cat_nonroot",
+        )
+        self.assertNotIn('emoji-id="BAD_ID"', text)
+        self.assertEqual(kb.inline_keyboard[0][0].callback_data, "buy_plan_10")
+
+        # _send_text_with_optional_effect falls back cleanly on BadRequest parse error
+        calls = []
+
+        async def _fake_send(**kw):
+            calls.append(kw)
+            if len(calls) == 1:
+                from telegram.error import BadRequest
+                raise BadRequest("Can't parse entities: unsupported tag")
+            return types.SimpleNamespace(message_id=1)
+
+        fake_bot = types.SimpleNamespace(send_message=_fake_send)
+        res = asyncio.run(bot._send_text_with_optional_effect(
+            fake_bot, 123, "<b>bad <tg-emoji emoji-id='1'>✨</tg-emoji> text</b>", kb
+        ))
+        self.assertEqual(res.message_id, 1)
+        self.assertGreaterEqual(len(calls), 2)
+
 
 class AutoKeyFulfillmentTests(unittest.TestCase):
     def test_bot_fulfill_uses_api_when_local_stock_empty(self):
