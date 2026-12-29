@@ -573,6 +573,16 @@ class HealthServer:
 
             def do_GET(self):
                 path = self.path.partition("?")[0]
+                if path == "/ping":
+                    body = b"ok"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", "2")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        self.wfile.write(body)
+                    return
                 if path not in ("/", "/healthz", "/readyz"):
                     if self._handle_mini_app():
                         return
@@ -693,7 +703,7 @@ class SinglePollerBot(ExtBot):
 
     def __init__(self, token, polling_lease, **kwargs):
         kwargs.setdefault("request", HTTPXRequest(
-            connection_pool_size=64,
+            connection_pool_size=24,
             read_timeout=12.0,
             write_timeout=12.0,
             connect_timeout=8.0,
@@ -7009,12 +7019,12 @@ def main(polling_lease=None):
     # media calls NEVER block normal button taps, /start, or payments.
     builder = (
         Application.builder()
-        .concurrent_updates(64)
+        .concurrent_updates(16)
         .post_init(post_init)
     )
     if polling_lease is None:
         main_request = HTTPXRequest(
-            connection_pool_size=64,
+            connection_pool_size=24,
             read_timeout=12.0,
             write_timeout=12.0,
             connect_timeout=8.0,
@@ -7251,8 +7261,8 @@ def run_bot(max_poll_retries: int = 6):
                         # does not create a current loop automatically).
                         with asyncio.Runner() as runner:
                             loop = runner.get_loop()
-                            # Larger thread pool prevents MongoDB Atlas calls from stalling on 1-CPU hosts.
-                            loop.set_default_executor(ThreadPoolExecutor(max_workers=24))
+                            # Tuned pool for Render Free (0.1 CPU / 512MB RAM) — avoids thread thrashing.
+                            loop.set_default_executor(ThreadPoolExecutor(max_workers=10))
                             main(polling_lease=lease)
                     finally:
                         # Release only after PTB and Runner have stopped all

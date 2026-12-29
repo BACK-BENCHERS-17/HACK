@@ -44,7 +44,7 @@ INIT_DATA_MAX_AGE_SECONDS = 86400  # 24 hours
 DEFAULT_MIN_TOPUP_PAISE = 1000     # Rs. 10
 DEFAULT_MAX_TOPUP_PAISE = 5000000  # Rs. 50,000
 MAX_CUSTOM_EMOJI_BYTES = 768 * 1024
-MAX_CUSTOM_EMOJI_CACHE = 300
+MAX_CUSTOM_EMOJI_CACHE = 120
 NEGATIVE_EMOJI_CACHE_TTL = 180.0
 EMOJI_ALLOWLIST_TTL = 30.0
 _EMOJI_ID_RE = re.compile(r"^\d{5,24}$")
@@ -883,7 +883,7 @@ def _guess_tg_media_mime(file_path: str, media_type: str = "") -> str:
 
 
 MEDIA_DISK_CACHE_DIR = os.path.join(tempfile.gettempdir(), "hack_store_media_cache")
-MAX_MEDIA_CACHE_BYTES = 16 * 1024 * 1024  # 16 MB per video/image
+MAX_MEDIA_CACHE_BYTES = 8 * 1024 * 1024  # 8 MB cap keeps Render Free 512MB tmpfs lean
 _MEDIA_CACHE_LOCK = threading.Lock()
 
 
@@ -933,9 +933,9 @@ def _load_or_cache_tg_media(file_id: str, file_path: str, fallback_ct: str, bot_
                         for f in os.listdir(MEDIA_DISK_CACHE_DIR)
                         if f.endswith(".bin")
                     ]
-                    if len(bins) >= 24:
+                    if len(bins) >= 8:
                         bins.sort(key=lambda p: os.path.getmtime(p))
-                        for old in bins[: len(bins) - 20]:
+                        for old in bins[: len(bins) - 6]:
                             try:
                                 os.remove(old)
                                 mp = old[:-4] + ".meta"

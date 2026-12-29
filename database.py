@@ -32,8 +32,8 @@ class DatabaseManager:
     def __init__(self):
         self.client = MongoClient(
             MONGO_URI,
-            minPoolSize=2,
-            maxPoolSize=30,
+            minPoolSize=1,
+            maxPoolSize=12,
             maxIdleTimeMS=45000,
             serverSelectionTimeoutMS=5000,
             connectTimeoutMS=5000,
