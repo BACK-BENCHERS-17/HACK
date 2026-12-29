@@ -309,6 +309,132 @@ def _payment_creds_summary(mongo_db, bot_token: str) -> Dict[str, Any]:
     }
 
 
+def _serialize_all_admin_products(mongo_db) -> List[Dict[str, Any]]:
+    """Batch-fetch ALL products, plans, and key counts in 3 queries (zero N+1!)."""
+    products = list(mongo_db.products.find({}).sort("_id", ASCENDING))
+    if not products:
+        return []
+    plans_by_prod: Dict[int, List[Dict[str, Any]]] = {}
+    all_plan_ids: List[int] = []
+    for pl in mongo_db.plans.find({}).sort("price", ASCENDING):
+        pid = int(pl.get("product_id") or 0)
+        plans_by_prod.setdefault(pid, []).append(pl)
+        all_plan_ids.append(pl["_id"])
+
+    stock_map: Dict[int, int] = {}
+    sold_map: Dict[int, int] = {}
+    if all_plan_ids:
+        try:
+            for row in mongo_db.keys.aggregate([
+                {"$match": {"plan_id": {"$in": all_plan_ids}}},
+                {"$group": {"_id": {"plan_id": "$plan_id", "is_sold": "$is_sold"}, "count": {"$sum": 1}}},
+            ]):
+                gid = row.get("_id") or {}
+                pl_id = int(gid.get("plan_id") or 0)
+                if int(gid.get("is_sold") or 0) == 1:
+                    sold_map[pl_id] = int(row["count"])
+                else:
+                    stock_map[pl_id] = int(row["count"])
+        except Exception:
+            # Fallback for minimal test fakes without compound $group
+            for k in mongo_db.keys.find({"plan_id": {"$in": all_plan_ids}}, {"plan_id": 1, "is_sold": 1}):
+                pl_id = int(k.get("plan_id") or 0)
+                if int(k.get("is_sold") or 0) == 1:
+                    sold_map[pl_id] = sold_map.get(pl_id, 0) + 1
+                else:
+                    stock_map[pl_id] = stock_map.get(pl_id, 0) + 1
+
+    out = []
+    for p in products:
+        pid = int(p.get("_id") or 0)
+        plans_out = []
+        total_stock = 0
+        for pl in plans_by_prod.get(pid, []):
+            pl_id = int(pl.get("_id") or 0)
+            st = stock_map.get(pl_id, 0)
+            sd = sold_map.get(pl_id, 0)
+            total_stock += st
+            plans_out.append({
+                "id": pl_id,
+                "product_id": pid,
+                "duration": str(pl.get("duration") or ""),
+                "price_paise": int(pl.get("price") or 0),
+                "stock": st,
+                "sold": sd,
+                "api_product_id": str(pl.get("api_product_id") or ""),
+                "api_product_name": str(pl.get("api_product_name") or ""),
+                "api_enabled": bool(pl.get("api_enabled") and pl.get("api_product_id")),
+            })
+        out.append({
+            "id": pid,
+            "name": str(p.get("name") or ""),
+            "description": str(p.get("description") or ""),
+            "type": _normalize_category(p.get("type")),
+            "is_active": int(p.get("is_active", 1)) == 1,
+            "media_url": str(p.get("media_url") or p.get("image_url") or ""),
+            "media_type": str(p.get("media_type") or ""),
+            "demo_url": str(p.get("demo_url") or ""),
+            "demo_type": str(p.get("demo_type") or ""),
+            "emoji_id": str(p.get("emoji_id") or ""),
+            "emoji_fallback": str(p.get("emoji_fallback") or ""),
+            "download_link": str(p.get("download_link") or ""),
+            "total_stock": total_stock,
+            "plans": plans_out,
+        })
+    return out
+
+
+def _serialize_admin_users_batch(mongo_db, users: List[Dict[str, Any]], admin_ids: List[int]) -> List[Dict[str, Any]]:
+    """Batch-fetch user key counts in 1 query (zero N+1!)."""
+    if not users:
+        return []
+    uids = [int(u.get("_id") or u.get("user_id") or 0) for u in users]
+    counts: Dict[int, int] = {}
+    try:
+        for row in mongo_db.keys.aggregate([
+            {"$match": {"sold_to": {"$in": uids}}},
+            {"$group": {"_id": "$sold_to", "count": {"$sum": 1}}},
+        ]):
+            if row.get("_id") is not None:
+                counts[int(row["_id"])] = int(row["count"])
+    except Exception:
+        for k in mongo_db.keys.find({"sold_to": {"$in": uids}}, {"sold_to": 1}):
+            if k.get("sold_to") is not None:
+                su = int(k["sold_to"])
+                counts[su] = counts.get(su, 0) + 1
+    out = []
+    now = datetime.now()
+    for u in users:
+        uid = int(u.get("_id") or u.get("user_id") or 0)
+        is_reseller = bool(u.get("is_reseller"))
+        expiry = str(u.get("reseller_expiry") or "")
+        reseller_active = False
+        if is_reseller and expiry:
+            try:
+                reseller_active = now < datetime.fromisoformat(expiry)
+            except Exception:
+                reseller_active = False
+        out.append({
+            "id": uid,
+            "first_name": str(u.get("first_name") or "User"),
+            "username": str(u.get("username") or ""),
+            "balance_paise": int(u.get("balance") or 0),
+            "total_spent_paise": int(u.get("total_spent") or 0),
+            "keys_count": counts.get(uid, 0),
+            "total_referrals": int(u.get("total_referrals") or 0),
+            "referral_earnings_paise": int(u.get("referral_earnings") or 0),
+            "is_banned": int(u.get("is_banned") or 0) == 1,
+            "is_staff": int(u.get("is_staff") or 0) == 1,
+            "is_super_admin": uid in admin_ids,
+            "is_reseller": reseller_active,
+            "reseller_discount": float(u.get("reseller_discount") or 0.0),
+            "reseller_expiry": expiry,
+            "joined_at": str(u.get("joined_at") or u.get("created_at") or ""),
+            "last_broadcast_status": str(u.get("last_broadcast_status") or ""),
+        })
+    return out
+
+
 def _serialize_admin_product(mongo_db, p: Dict[str, Any]) -> Dict[str, Any]:
     pid = int(p.get("_id") or 0)
     plans_out = []
@@ -575,9 +701,9 @@ def handle_admin_request(
             })
             return True
 
-        # ── 2. Products CRUD ────────────────────────────────────────────
+        # ── 2. Products CRUD (batched — 3 queries total!) ───────────────
         if raw_path == "/api/admin/products" and method in ("GET", "HEAD"):
-            items = [_serialize_admin_product(mongo_db, p) for p in mongo_db.products.find({}).sort("_id", ASCENDING)]
+            items = _serialize_all_admin_products(mongo_db)
             _json_response(handler, 200, {"ok": True, "items": items})
             return True
 
@@ -1050,14 +1176,20 @@ def handle_admin_request(
             _json_response(handler, 200, {"ok": True, "items": out_items, "total": len(items), "cached": cached})
             return True
 
-        # ── 6. Tickets ──────────────────────────────────────────────────
+        # ── 6. Tickets (batched user lookup — zero N+1!) ────────────────
         if raw_path == "/api/admin/tickets" and method in ("GET", "HEAD"):
             status_filter = str((params.get("status") or ["OPEN"])[0]).upper()
             q = {} if status_filter == "ALL" else {"status": status_filter}
+            tkt_docs = list(mongo_db.tickets.find(q).sort("created_at", DESCENDING).limit(100))
+            t_uids = list({int(t.get("user_id") or 0) for t in tkt_docs if t.get("user_id")})
+            user_map = {
+                int(u["_id"]): u
+                for u in mongo_db.users.find({"_id": {"$in": t_uids}}, {"first_name": 1, "username": 1})
+            } if t_uids else {}
             out = []
-            for t in mongo_db.tickets.find(q).sort("created_at", DESCENDING).limit(100):
+            for t in tkt_docs:
                 t_uid = int(t.get("user_id") or 0)
-                u = mongo_db.users.find_one({"_id": t_uid}, {"first_name": 1, "username": 1}) or {}
+                u = user_map.get(t_uid) or {}
                 out.append({
                     "id": int(t.get("_id") or 0),
                     "user_id": t_uid,
@@ -1098,20 +1230,26 @@ def handle_admin_request(
                     "replied_by": uid,
                 }},
             )
-            _unpin_ticket_alerts(bot_token, tkt.get("admin_pins") or [])
             msg_html = (
                 f"<blockquote><b>Support Reply · Ticket #{tid}</b></blockquote>\n\n"
                 f"<i>Your message:</i>\n<blockquote>{html.escape(str(tkt.get('message') or '')[:400])}</blockquote>\n\n"
                 f"<b>Admin Reply:</b>\n{html.escape(reply_text)}"
             )
             sent_ok, mid, _ = _send_tg_message(bot_token, t_uid, msg_html)
-            if sent_ok and mid:
-                _tg_api_post(bot_token, "pinChatMessage", {"chat_id": t_uid, "message_id": mid, "disable_notification": False}, timeout=5.0)
+            pins = list(tkt.get("admin_pins") or [])
+
+            def _post_reply_pins():
+                if pins:
+                    _unpin_ticket_alerts(bot_token, pins)
+                if sent_ok and mid:
+                    _tg_api_post(bot_token, "pinChatMessage", {"chat_id": t_uid, "message_id": mid, "disable_notification": False}, timeout=5.0)
+
+            threading.Thread(target=_post_reply_pins, daemon=True).start()
             _log_admin(mongo_db, uid, "Replied ticket", f"#{tid} -> user {t_uid}")
             _json_response(handler, 200, {"ok": True, "delivered": sent_ok, "ticket_id": tid})
             return True
 
-        # ── 7. Pending / Recent Payments ────────────────────────────────
+        # ── 7. Pending / Recent Payments (batched user lookup!) ─────────
         if raw_path == "/api/admin/payments" and method in ("GET", "HEAD"):
             status_filter = str((params.get("status") or ["PENDING"])[0]).upper()
             if status_filter == "OPEN":
@@ -1120,10 +1258,16 @@ def handle_admin_request(
                 q = {}
             else:
                 q = {"status": status_filter}
+            pay_docs = list(mongo_db.fund_requests.find(q).sort("_id", DESCENDING).limit(80))
+            p_uids = list({int(r.get("user_id") or 0) for r in pay_docs if r.get("user_id")})
+            user_map = {
+                int(u["_id"]): u
+                for u in mongo_db.users.find({"_id": {"$in": p_uids}}, {"first_name": 1, "username": 1})
+            } if p_uids else {}
             items = []
-            for req in mongo_db.fund_requests.find(q).sort("_id", DESCENDING).limit(80):
+            for req in pay_docs:
                 r_uid = int(req.get("user_id") or 0)
-                u = mongo_db.users.find_one({"_id": r_uid}, {"first_name": 1, "username": 1}) or {}
+                u = user_map.get(r_uid) or {}
                 items.append({
                     "id": int(req.get("_id") or 0),
                     "user_id": r_uid,
@@ -1270,10 +1414,8 @@ def handle_admin_request(
                         {"username": {"$regex": esc_q, "$options": "i"}},
                         {"first_name": {"$regex": esc_q, "$options": "i"}},
                     ]}
-            users_out = [
-                _serialize_admin_user(mongo_db, u, admin_ids)
-                for u in mongo_db.users.find(query).sort("total_spent", DESCENDING).limit(60)
-            ]
+            raw_users = list(mongo_db.users.find(query).sort("total_spent", DESCENDING).limit(60))
+            users_out = _serialize_admin_users_batch(mongo_db, raw_users, admin_ids)
             _json_response(handler, 200, {"ok": True, "items": users_out})
             return True
 
@@ -1465,9 +1607,10 @@ def handle_admin_request(
             _json_response(handler, 200, {"ok": True, "job": job})
             return True
 
-        # ── 11. Settings & Store Config ─────────────────────────────────
+        # ── 11. Settings & Store Config (single DB read!) ───────────────
         if raw_path == "/api/admin/settings" and method in ("GET", "HEAD"):
-            out = {k: _get_setting(mongo_db, k, "") for k in sorted(_EDITABLE_SETTING_KEYS)}
+            all_s = {str(d["_id"]): d.get("value") for d in mongo_db.settings.find({}) if "_id" in d}
+            out = {k: (all_s.get(k) if all_s.get(k) is not None else "") for k in sorted(_EDITABLE_SETTING_KEYS)}
             out["maintenance_mode"] = str(out.get("maintenance_mode") or "0") == "1"
             out["setup_video_enabled"] = str(out.get("setup_video_enabled") if out.get("setup_video_enabled") != "" else "1") != "0"
             if is_super:

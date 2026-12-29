@@ -703,27 +703,57 @@ class DatabaseManager:
 
     async def get_stock_summary(self) -> Dict[str, List[Dict[str, Any]]]:
         def _op():
-            summary = {}
-            for prod in self.db.products.find({"is_active": 1}).sort("name", ASCENDING):
-                plans = list(self.db.plans.find({"product_id": prod["_id"]}).sort("price", ASCENDING))
-                entries = []
-                for plan in plans:
-                    count = self.db.keys.count_documents({"plan_id": plan["_id"], "is_sold": 0})
-                    entries.append({"duration": plan["duration"], "count": count})
-                summary[prod["name"]] = entries
-            return summary
+            products = list(self.db.products.find({"is_active": 1}).sort("name", ASCENDING))
+            if not products:
+                return {}
+            prod_ids = [p["_id"] for p in products]
+            plans_by_prod: Dict[Any, List[dict]] = {}
+            plan_ids = []
+            for pl in self.db.plans.find({"product_id": {"$in": prod_ids}}).sort("price", ASCENDING):
+                plans_by_prod.setdefault(pl["product_id"], []).append(pl)
+                plan_ids.append(pl["_id"])
+            counts: Dict[Any, int] = {}
+            if plan_ids:
+                for row in self.db.keys.aggregate([
+                    {"$match": {"plan_id": {"$in": plan_ids}, "is_sold": 0}},
+                    {"$group": {"_id": "$plan_id", "count": {"$sum": 1}}},
+                ]):
+                    counts[row["_id"]] = int(row["count"])
+            return {
+                prod["name"]: [
+                    {"duration": pl["duration"], "count": counts.get(pl["_id"], 0)}
+                    for pl in plans_by_prod.get(prod["_id"], [])
+                ]
+                for prod in products
+            }
         return await asyncio.to_thread(_op)
 
     async def get_stock_overview(self) -> List[Dict[str, Any]]:
-        """Structured live stock grouped with category, prices, counts, and Auto API status."""
+        """Structured live stock in 3 batched MongoDB queries (zero N+1 latency)."""
         def _op():
+            products = list(self.db.products.find({"is_active": 1}).sort("name", ASCENDING))
+            if not products:
+                return []
+            prod_ids = [p["_id"] for p in products]
+            plans_by_prod: Dict[Any, List[dict]] = {}
+            plan_ids = []
+            for pl in self.db.plans.find({"product_id": {"$in": prod_ids}}).sort("price", ASCENDING):
+                plans_by_prod.setdefault(pl["product_id"], []).append(pl)
+                plan_ids.append(pl["_id"])
+            counts: Dict[Any, int] = {}
+            if plan_ids:
+                for row in self.db.keys.aggregate([
+                    {"$match": {"plan_id": {"$in": plan_ids}, "is_sold": 0}},
+                    {"$group": {"_id": "$plan_id", "count": {"$sum": 1}}},
+                ]):
+                    counts[row["_id"]] = int(row["count"])
             items = []
-            for prod in self.db.products.find({"is_active": 1}).sort("name", ASCENDING):
+            for prod in products:
                 plans_out = []
                 total_ready = 0
                 has_auto = False
-                for plan in self.db.plans.find({"product_id": prod["_id"]}).sort("price", ASCENDING):
-                    cnt = int(self.db.keys.count_documents({"plan_id": plan["_id"], "is_sold": 0}))
+                for plan in plans_by_prod.get(prod["_id"], []):
+                    cnt = counts.get(plan["_id"], 0)
                     api_auto = bool(plan.get("api_enabled") and plan.get("api_product_id"))
                     total_ready += cnt
                     if api_auto:

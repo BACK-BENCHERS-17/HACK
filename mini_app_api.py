@@ -82,6 +82,51 @@ def clear_emoji_caches():
         _TG_FILE_PATH_CACHE.clear()
         _EMOJI_ALLOWLIST_CACHE = (0.0, set())
 
+
+# ── Fast In-Memory Response & Auth Caches (keyed by id(mongo_db)) ────────────
+_PERF_LOCK = threading.Lock()
+_SETTINGS_SNAP_CACHE: Dict[int, Tuple[float, Dict[str, Any]]] = {}
+_BOOTSTRAP_CACHE: Dict[int, Tuple[float, Dict[str, Any]]] = {}
+_PRODUCTS_SNAP_CACHE: Dict[int, Tuple[float, List[Dict[str, Any]]]] = {}
+_LEADERBOARD_CACHE: Dict[int, Tuple[float, List[Dict[str, Any]]]] = {}
+_INIT_DATA_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_USER_TOUCH_CACHE: Dict[Tuple[int, int], float] = {}
+
+
+def invalidate_store_caches(mongo_db=None):
+    """Immediately drop cached public store snapshots after any write."""
+    with _PERF_LOCK:
+        if mongo_db is None:
+            _SETTINGS_SNAP_CACHE.clear()
+            _BOOTSTRAP_CACHE.clear()
+            _PRODUCTS_SNAP_CACHE.clear()
+            _LEADERBOARD_CACHE.clear()
+        else:
+            key = id(mongo_db)
+            _SETTINGS_SNAP_CACHE.pop(key, None)
+            _BOOTSTRAP_CACHE.pop(key, None)
+            _PRODUCTS_SNAP_CACHE.pop(key, None)
+            _LEADERBOARD_CACHE.pop(key, None)
+
+
+def _get_all_settings_cached(mongo_db, ttl: float = 15.0) -> Dict[str, Any]:
+    key = id(mongo_db)
+    now = time.monotonic()
+    with _PERF_LOCK:
+        hit = _SETTINGS_SNAP_CACHE.get(key)
+        if hit and hit[0] > now:
+            return hit[1]
+    snap: Dict[str, Any] = {}
+    try:
+        for doc in mongo_db.settings.find({}):
+            if "_id" in doc:
+                snap[str(doc["_id"])] = doc.get("value")
+    except Exception:
+        return {}
+    with _PERF_LOCK:
+        _SETTINGS_SNAP_CACHE[key] = (now + ttl, snap)
+    return snap
+
 CATEGORY_LABELS = {
     "root": "Root Only",
     "nonroot": "Non-Root Only",
@@ -585,7 +630,15 @@ def verify_telegram_init_data(
     if uid <= 0:
         return None
 
-    return {
+    auth_key = hashlib.sha256(init_data.encode("utf-8")).hexdigest()[:32]
+    if now_ts is None:
+        now_m = time.monotonic()
+        with _PERF_LOCK:
+            hit = _INIT_DATA_CACHE.get(auth_key)
+            if hit and hit[0] > now_m:
+                return dict(hit[1])
+
+    parsed_user = {
         "id": uid,
         "first_name": str(user_obj.get("first_name") or "")[:128],
         "last_name": str(user_obj.get("last_name") or "")[:128],
@@ -593,12 +646,23 @@ def verify_telegram_init_data(
         "photo_url": str(user_obj.get("photo_url") or "") if _is_http_url(user_obj.get("photo_url")) else "",
         "auth_date": auth_date,
     }
+    if now_ts is None:
+        with _PERF_LOCK:
+            if len(_INIT_DATA_CACHE) > 256:
+                _INIT_DATA_CACHE.clear()
+            _INIT_DATA_CACHE[auth_key] = (time.monotonic() + 60.0, dict(parsed_user))
+    return parsed_user
 
 
 def _json_response(handler, status: int, payload: Dict[str, Any]):
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    accept_enc = str(handler.headers.get("Accept-Encoding") or "").lower()
+    use_gz = "gzip" in accept_enc and len(raw) >= 1024
+    body = gzip.compress(raw, compresslevel=5) if use_gz else raw
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
+    if use_gz:
+        handler.send_header("Content-Encoding", "gzip")
     handler.send_header("Content-Length", str(len(body)))
     handler.send_header("Cache-Control", "no-store")
     handler.send_header("X-Content-Type-Options", "nosniff")
@@ -663,6 +727,15 @@ def _is_active_reseller_sync(mongo_db, user_id: int) -> Tuple[bool, float]:
 
 def _ensure_user_sync(mongo_db, auth_user: Dict[str, Any]) -> Dict[str, Any]:
     uid = auth_user["id"]
+    now_m = time.monotonic()
+    touch_key = (id(mongo_db), uid)
+    with _PERF_LOCK:
+        last_touch = _USER_TOUCH_CACHE.get(touch_key, 0.0)
+    # Fast read path: skip writing last_active on every single tap (touch once every 60s!)
+    if now_m - last_touch < 60.0:
+        existing = mongo_db.users.find_one({"_id": uid})
+        if existing:
+            return existing
     now_iso = datetime.now().isoformat()
     first_name = auth_user.get("first_name") or "User"
     username = auth_user.get("username") or ""
@@ -690,6 +763,10 @@ def _ensure_user_sync(mongo_db, auth_user: Dict[str, Any]) -> Dict[str, Any]:
         },
         upsert=True,
     )
+    with _PERF_LOCK:
+        if len(_USER_TOUCH_CACHE) > 2000:
+            _USER_TOUCH_CACHE.clear()
+        _USER_TOUCH_CACHE[touch_key] = now_m
     doc = mongo_db.users.find_one({"_id": uid}) or {}
     return doc
 
@@ -1061,6 +1138,30 @@ def _media_client_url(raw_value: Any, raw_type: Any, proxy_path: str) -> Tuple[s
     if mtype in ("photo", "video", "animation"):
         return proxy_path, mtype
     return proxy_path, "photo"
+
+
+def _serialize_products_cached(mongo_db, category: str = "all", query: str = "", ttl: float = 10.0) -> List[Dict[str, Any]]:
+    key = id(mongo_db)
+    now = time.monotonic()
+    with _PERF_LOCK:
+        hit = _PRODUCTS_SNAP_CACHE.get(key)
+        all_items = hit[1] if (hit and hit[0] > now) else None
+    if all_items is None:
+        all_items = _serialize_products_sync(mongo_db, category="all", query="")
+        with _PERF_LOCK:
+            _PRODUCTS_SNAP_CACHE[key] = (now + ttl, all_items)
+    norm_cat = _normalize_category(category)
+    q_low = (query or "").strip().lower()
+    if norm_cat not in ("root", "nonroot", "ios", "pc") and not q_low:
+        return all_items
+    out = []
+    for it in all_items:
+        if norm_cat in ("root", "nonroot", "ios", "pc") and it["type"] not in (norm_cat, "both"):
+            continue
+        if q_low and q_low not in it["name"].lower() and q_low not in it["description_text"].lower() and q_low not in it["type"]:
+            continue
+        out.append(it)
+    return out
 
 
 def _serialize_products_sync(mongo_db, category: str = "all", query: str = "") -> List[Dict[str, Any]]:
@@ -1465,7 +1566,7 @@ def handle_http_request(
             if not auth:
                 return True
             auth_user, user_doc = auth
-            return mini_app_admin_api.handle_admin_request(
+            handled = mini_app_admin_api.handle_admin_request(
                 handler,
                 raw_path=raw_path,
                 method=method,
@@ -1481,17 +1582,33 @@ def handle_http_request(
                 panel_api_settings_getter=panel_api_settings_getter,
                 rzp_module=rzp,
             )
+            if method in ("POST", "PATCH", "PUT", "DELETE"):
+                invalidate_store_caches(mongo_db)
+            return handled
 
-        # ── Public: Bootstrap ───────────────────────────────────────────
+        # ── Public: Bootstrap (cached 15s, single settings fetch!) ──────
         if raw_path == "/api/bootstrap" and method in ("GET", "HEAD"):
-            brand = str(_get_setting_sync(mongo_db, "global_brand_name", "") or os.getenv("BRAND_NAME", "Hack Store")).strip()
-            support_user = str(_get_setting_sync(mongo_db, "support_user", "@YourSupportHandle") or "").strip()
-            gw = str(_get_setting_sync(mongo_db, "payment_gateway", "fam") or "fam")
+            cache_k = id(mongo_db)
+            now_m = time.monotonic()
+            with _PERF_LOCK:
+                hit = _BOOTSTRAP_CACHE.get(cache_k)
+                if hit and hit[0] > now_m:
+                    _json_response(handler, 200, hit[1])
+                    return True
+
+            s_map = _get_all_settings_cached(mongo_db, ttl=15.0)
+            def _sv(k: str, d: Any = "") -> Any:
+                v = s_map.get(k)
+                return d if v is None else v
+
+            brand = str(_sv("global_brand_name", "") or os.getenv("BRAND_NAME", "Hack Store")).strip()
+            support_user = str(_sv("support_user", "@YourSupportHandle") or "").strip()
+            gw = str(_sv("payment_gateway", "fam") or "fam")
             if gw not in ("fam", "razorpay"):
                 gw = "fam"
-            setup_url = str(_get_setting_sync(mongo_db, "setup_video_url", "") or "").strip()
-            how_to_vid = str(_get_setting_sync(mongo_db, "how_to_video", "") or "").strip()
-            global_dl = str(_get_setting_sync(mongo_db, "global_channel_link", "") or "").strip()
+            setup_url = str(_sv("setup_video_url", "") or "").strip()
+            how_to_vid = str(_sv("how_to_video", "") or "").strip()
+            global_dl = str(_sv("global_channel_link", "") or "").strip()
             bot_uname = (bot_username_getter() if bot_username_getter else "").lstrip("@")
 
             users_cnt = int(mongo_db.users.count_documents({}))
@@ -1523,17 +1640,17 @@ def handle_http_request(
             preload_ids = list(dict.fromkeys(preload_ids))[:48]
 
             setup_client_url, setup_client_type = _media_client_url(
-                setup_url, _get_setting_sync(mongo_db, "setup_video_type", ""), "/api/tg-media/setting/setup_video"
+                setup_url, _sv("setup_video_type", ""), "/api/tg-media/setting/setup_video"
             )
-            start_raw = _get_setting_sync(mongo_db, "start_media_url", "")
+            start_raw = _sv("start_media_url", "")
             start_client_url, start_client_type = _media_client_url(
-                start_raw, _get_setting_sync(mongo_db, "start_media_type", ""), "/api/tg-media/setting/start_media"
+                start_raw, _sv("start_media_type", ""), "/api/tg-media/setting/start_media"
             )
 
-            _json_response(handler, 200, {
+            payload_bs = {
                 "ok": True,
                 "brand_name": brand or "Hack Store",
-                "maintenance_mode": str(_get_setting_sync(mongo_db, "maintenance_mode", "0")) == "1",
+                "maintenance_mode": str(_sv("maintenance_mode", "0")) == "1",
                 "payment_gateway": gw,
                 "support_user": support_user,
                 "support_url": _support_url(support_user),
@@ -1542,11 +1659,11 @@ def handle_http_request(
                 "start_media_type": start_client_type,
                 "setup_video_url": setup_client_url,
                 "setup_video_type": setup_client_type,
-                "setup_video_caption": _clean_html_to_text(_get_setting_sync(mongo_db, "setup_video_caption", "")),
-                "how_to_text": _clean_html_to_text(_get_setting_sync(mongo_db, "how_to_text", "")),
+                "setup_video_caption": _clean_html_to_text(_sv("setup_video_caption", "")),
+                "how_to_text": _clean_html_to_text(_sv("how_to_text", "")),
                 "how_to_video": how_to_vid if _is_http_url(how_to_vid) else "",
-                "faq_text": _clean_html_to_text(_get_setting_sync(mongo_db, "faq_text", "")),
-                "tos_text": _clean_html_to_text(_get_setting_sync(mongo_db, "tos_text", "")),
+                "faq_text": _clean_html_to_text(_sv("faq_text", "")),
+                "tos_text": _clean_html_to_text(_sv("tos_text", "")),
                 "bot_username": bot_uname,
                 "mini_app_url": _mini_app_direct_url(bot_uname),
                 "custom_emojis": custom_emojis_map,
@@ -1557,7 +1674,10 @@ def handle_http_request(
                     "available_keys": avail_keys,
                     "sold_keys": sold_keys,
                 },
-            })
+            }
+            with _PERF_LOCK:
+                _BOOTSTRAP_CACHE[cache_k] = (now_m + 15.0, payload_bs)
+            _json_response(handler, 200, payload_bs)
             return True
 
         # ── Public: Telegram Media Proxy (photos, videos, GIFs, demos) ──
@@ -1652,11 +1772,11 @@ def handle_http_request(
             })
             return True
 
-        # ── Public: Products ────────────────────────────────────────────
+        # ── Public: Products (cached 10s, instant filter!) ──────────────
         if raw_path == "/api/products" and method in ("GET", "HEAD"):
             category = (params.get("category") or ["all"])[0]
             q = (params.get("q") or [""])[0]
-            items = _serialize_products_sync(mongo_db, category=category, query=q)
+            items = _serialize_products_cached(mongo_db, category=category, query=q)
             _json_response(handler, 200, {
                 "ok": True,
                 "category": _normalize_category(category),
@@ -1664,9 +1784,9 @@ def handle_http_request(
             })
             return True
 
-        # ── Public: Live Stock ──────────────────────────────────────────
+        # ── Public: Live Stock (reuses cached catalog!) ─────────────────
         if raw_path == "/api/stock" and method in ("GET", "HEAD"):
-            items = _serialize_products_sync(mongo_db, category="all", query="")
+            items = _serialize_products_cached(mongo_db, category="all", query="")
             cats: Dict[str, Dict[str, int]] = {
                 c: {"products": 0, "keys": 0} for c in ("root", "nonroot", "ios", "pc")
             }
@@ -1703,31 +1823,47 @@ def handle_http_request(
             })
             return True
 
-        # ── Public: Leaderboard ─────────────────────────────────────────
+        # ── Public: Leaderboard (cached 60s) ────────────────────────────
         if raw_path == "/api/leaderboard" and method in ("GET", "HEAD"):
-            cursor = mongo_db.users.find(
-                {"total_spent": {"$gt": 0}},
-                {"first_name": 1, "total_spent": 1},
-            ).sort("total_spent", DESCENDING).limit(10)
-            leaders = [
-                {
-                    "rank": idx + 1,
-                    "first_name": str(d.get("first_name") or "User")[:48],
-                    "total_spent_paise": int(d.get("total_spent") or 0),
-                }
-                for idx, d in enumerate(cursor)
-            ]
+            lk = id(mongo_db)
+            now_m = time.monotonic()
+            with _PERF_LOCK:
+                lhit = _LEADERBOARD_CACHE.get(lk)
+                leaders = lhit[1] if (lhit and lhit[0] > now_m) else None
+            if leaders is None:
+                cursor = mongo_db.users.find(
+                    {"total_spent": {"$gt": 0}},
+                    {"first_name": 1, "total_spent": 1},
+                ).sort("total_spent", DESCENDING).limit(10)
+                leaders = [
+                    {
+                        "rank": idx + 1,
+                        "first_name": str(d.get("first_name") or "User")[:48],
+                        "total_spent_paise": int(d.get("total_spent") or 0),
+                    }
+                    for idx, d in enumerate(cursor)
+                ]
+                with _PERF_LOCK:
+                    _LEADERBOARD_CACHE[lk] = (now_m + 60.0, leaders)
             _json_response(handler, 200, {"ok": True, "items": leaders})
             return True
 
-        # ── Authenticated: Me ───────────────────────────────────────────
+        # ── Authenticated: Me (zero redundant reseller query!) ──────────
         if raw_path == "/api/me" and method in ("GET", "HEAD"):
             auth = require_auth()
             if not auth:
                 return True
             auth_user, user_doc = auth
             uid = auth_user["id"]
-            is_reseller, discount = _is_active_reseller_sync(mongo_db, uid)
+            is_reseller = False
+            discount = 0.0
+            if user_doc.get("is_reseller") and user_doc.get("reseller_expiry"):
+                try:
+                    if datetime.now() < datetime.fromisoformat(str(user_doc["reseller_expiry"])):
+                        is_reseller = True
+                        discount = max(0.0, min(95.0, float(user_doc.get("reseller_discount", 0.0))))
+                except Exception:
+                    pass
             keys_count = int(mongo_db.keys.count_documents({"sold_to": uid}))
             bot_uname = (bot_username_getter() if bot_username_getter else "").lstrip("@")
             ref_link = f"https://t.me/{bot_uname}?start=ref_{uid}" if bot_uname else ""
@@ -1736,6 +1872,7 @@ def handle_http_request(
             can_admin = is_super_admin or is_staff_user
             open_tickets_count = int(mongo_db.tickets.count_documents({"status": "OPEN"})) if can_admin else 0
             pending_payments_count = int(mongo_db.fund_requests.count_documents({"status": {"$in": ["PENDING", "PAID_NO_STOCK"]}})) if can_admin else 0
+            maint_val = _get_all_settings_cached(mongo_db).get("maintenance_mode", "0")
             _json_response(handler, 200, {
                 "ok": True,
                 "user_id": uid,
@@ -1756,11 +1893,11 @@ def handle_http_request(
                 "can_admin": can_admin,
                 "open_tickets_count": open_tickets_count,
                 "pending_payments_count": pending_payments_count,
-                "maintenance_mode": str(_get_setting_sync(mongo_db, "maintenance_mode", "0")) == "1",
+                "maintenance_mode": str(maint_val) == "1",
             })
             return True
 
-        # ── Authenticated: My Keys ──────────────────────────────────────
+        # ── Authenticated: My Keys (batched — ZERO N+1!) ────────────────
         if raw_path == "/api/me/keys" and method in ("GET", "HEAD"):
             auth = require_auth()
             if not auth:
@@ -1773,16 +1910,20 @@ def handle_http_request(
             except ValueError:
                 offset, limit = 0, 50
             total = int(mongo_db.keys.count_documents({"sold_to": uid}))
-            cursor = (
+            key_docs = list(
                 mongo_db.keys.find({"sold_to": uid})
                 .sort("purchase_date", DESCENDING)
                 .skip(offset)
                 .limit(limit)
             )
+            plan_ids = list({k.get("plan_id") for k in key_docs if k.get("plan_id") is not None})
+            plan_map = {pl["_id"]: pl for pl in mongo_db.plans.find({"_id": {"$in": plan_ids}})} if plan_ids else {}
+            prod_ids = list({pl.get("product_id") for pl in plan_map.values() if pl.get("product_id") is not None})
+            prod_map = {pr["_id"]: pr for pr in mongo_db.products.find({"_id": {"$in": prod_ids}})} if prod_ids else {}
             items = []
-            for k in cursor:
-                plan = mongo_db.plans.find_one({"_id": k.get("plan_id")})
-                prod = mongo_db.products.find_one({"_id": plan["product_id"]}) if plan else None
+            for k in key_docs:
+                plan = plan_map.get(k.get("plan_id"))
+                prod = prod_map.get(plan["product_id"]) if plan else None
                 dl_link = str(prod.get("download_link") or "") if prod else ""
                 items.append({
                     "name": str(prod.get("name") or "Unknown") if prod else "Unknown",
@@ -1853,7 +1994,8 @@ def handle_http_request(
                 {"_id": uid},
                 {"$inc": {"total_spent": final_price}},
                 return_document=ReturnDocument.AFTER,
-            ) or debited
+            )
+            invalidate_store_caches(mongo_db) or debited
 
             _json_response(handler, 200, {
                 "ok": True,

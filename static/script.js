@@ -1824,14 +1824,32 @@
   async function boot() {
     syncOfflineBanner();
     ensureLottieLoaded();
+    // Instant first paint from local cache (zero blank spinner on reopen!)
+    let paintedFromCache = false;
     try {
-      // Phase 1: fast essential load so UI paints immediately without timeout storms
+      const cachedBs = JSON.parse(localStorage.getItem("hs_bs_v1") || "null");
+      const cachedProds = JSON.parse(localStorage.getItem("hs_prods_v1") || "null");
+      if (cachedBs && cachedProds && Array.isArray(cachedProds)) {
+        state.bootstrap = cachedBs;
+        state.customEmojis = cachedBs.custom_emojis || {};
+        state.allProducts = cachedProds;
+        state.products = cachedProds.slice();
+        render();
+        paintedFromCache = true;
+      }
+    } catch (_) {}
+
+    try {
+      // Phase 1: refresh essential trio in parallel (fast cached backend!)
       await Promise.all([
         loadBootstrap(),
         loadProducts(),
         loadMe(),
       ]);
-      // Render right away; custom emojis pop in smoothly once preloaded!
+      try {
+        if (state.bootstrap) localStorage.setItem("hs_bs_v1", JSON.stringify(state.bootstrap));
+        if (state.allProducts.length) localStorage.setItem("hs_prods_v1", JSON.stringify(state.allProducts));
+      } catch (_) {}
       render();
       handleStartParam();
 
@@ -1848,6 +1866,10 @@
         if (state.tab === "keys" || state.tab === "profile") render();
       });
     } catch (err) {
+      if (paintedFromCache) {
+        toast(err.message || "Showing cached store data.", "error");
+        return;
+      }
       $("view-container").innerHTML = `
         <div class="empty-state">
           <div class="empty-icon">⚠️</div>
