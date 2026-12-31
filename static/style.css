@@ -362,7 +362,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .spotlight-card:active { transform: scale(0.975); }
 .spot-media {
   position: relative;
-  height: 118px;
+  height: 132px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -427,11 +427,12 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   margin-top: 2px;
 }
 .spot-price {
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 700;
   color: var(--on-primary);
-  background: var(--primary);
-  padding: 6px 12px;
+  background: linear-gradient(180deg, #37adff 0%, #1f93eb 100%);
+  box-shadow: 0 4px 12px rgba(46, 166, 255, 0.28);
+  padding: 6px 13px;
   border-radius: 999px;
   white-space: nowrap;
   flex-shrink: 0;
@@ -1679,20 +1680,94 @@ select.field-input { appearance: auto; }
   white-space: nowrap;
 }
 
-/* Zero-egress HD Telegram video poster & card */
-.video-thumb-poster { position: relative; }
+/* Zero-egress premium poster cards (zero overlap with logos!) */
+.video-thumb-poster {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  z-index: 1;
+  background:
+    radial-gradient(circle at 50% 48%, rgba(46, 166, 255, 0.22) 0%, rgba(16, 22, 32, 0.0) 62%),
+    repeating-linear-gradient(-45deg, rgba(255,255,255,0.018) 0 1px, transparent 1px 14px),
+    linear-gradient(160deg, #182334 0%, #0d121a 100%);
+}
+.video-thumb-poster.poster-cat-root {
+  background:
+    radial-gradient(circle at 50% 48%, rgba(139, 92, 246, 0.28) 0%, rgba(16, 22, 32, 0.0) 62%),
+    repeating-linear-gradient(-45deg, rgba(255,255,255,0.018) 0 1px, transparent 1px 14px),
+    linear-gradient(160deg, #1d1a33 0%, #0e111a 100%);
+}
+.video-thumb-poster.poster-cat-nonroot {
+  background:
+    radial-gradient(circle at 50% 48%, rgba(34, 197, 94, 0.24) 0%, rgba(16, 22, 32, 0.0) 62%),
+    repeating-linear-gradient(-45deg, rgba(255,255,255,0.018) 0 1px, transparent 1px 14px),
+    linear-gradient(160deg, #132524 0%, #0c1317 100%);
+}
+.video-thumb-poster.poster-cat-ios {
+  background:
+    radial-gradient(circle at 50% 48%, rgba(56, 189, 248, 0.26) 0%, rgba(16, 22, 32, 0.0) 62%),
+    repeating-linear-gradient(-45deg, rgba(255,255,255,0.018) 0 1px, transparent 1px 14px),
+    linear-gradient(160deg, #132436 0%, #0c121b 100%);
+}
+.video-thumb-poster.poster-cat-pc {
+  background:
+    radial-gradient(circle at 50% 48%, rgba(250, 204, 21, 0.22) 0%, rgba(16, 22, 32, 0.0) 62%),
+    repeating-linear-gradient(-45deg, rgba(255,255,255,0.018) 0 1px, transparent 1px 14px),
+    linear-gradient(160deg, #242117 0%, #0f1218 100%);
+}
+.poster-logo-ring {
+  width: 72px;
+  height: 72px;
+  border-radius: 20px;
+  display: grid;
+  place-items: center;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  transition: transform 0.25s var(--ease-pop);
+}
+.spotlight-card:hover .poster-logo-ring,
+.product-card:hover .poster-logo-ring { transform: scale(1.07); }
+.poster-logo-ring .tg-ce-banner {
+  width: 52px;
+  height: 52px;
+  font-size: 40px;
+}
 .video-pill-overlay {
   position: absolute;
-  bottom: 8px;
-  right: 8px;
-  background: rgba(12, 16, 22, 0.82);
-  color: #fff;
+  bottom: 9px;
+  right: 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  z-index: 3;
+  background: rgba(12, 16, 22, 0.78);
+  color: #f4f7fa;
   font-size: 11px;
   font-weight: 700;
-  padding: 3px 8px;
+  letter-spacing: 0.01em;
+  line-height: 1;
+  padding: 5px 9px;
   border-radius: 999px;
-  backdrop-filter: blur(6px);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.32);
+}
+.video-pill-overlay.pill-top {
+  top: 9px;
+  bottom: auto;
+}
+.video-pill-overlay svg {
+  width: 9px;
+  height: 9px;
+  color: var(--primary);
+  flex-shrink: 0;
 }
 .tg-video-card {
   display: flex;
@@ -1700,8 +1775,9 @@ select.field-input { appearance: auto; }
   gap: 12px;
   padding: 13px 14px;
   margin-bottom: 12px;
-  background: linear-gradient(135deg, rgba(46, 166, 255, 0.14), rgba(18, 24, 33, 0.92));
-  border: 1px solid rgba(46, 166, 255, 0.28);
+  background: linear-gradient(135deg, rgba(46, 166, 255, 0.16), rgba(18, 24, 33, 0.94));
+  border: 1px solid rgba(46, 166, 255, 0.32);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.25), var(--rim);
   border-radius: 14px;
 }
 .tg-video-icon {

@@ -129,10 +129,17 @@
               ${tgLink ? `<button class="btn btn-primary btn-sm" data-open-url="${esc(tgLink)}" type="button">Watch HD</button>` : ""}
             </div>`;
         }
+        const catCls = opts.cat ? `poster-cat-${esc(opts.cat)}` : "poster-cat-default";
+        const pillCls = opts.pillPos === "top" ? "video-pill-overlay pill-top" : "video-pill-overlay";
         return `
-          <div class="spot-center-ce video-thumb-poster">
-            ${ceHtml(opts.fallbackEmojiId || "", opts.fallbackEmoji || "🎮", "tg-ce-banner")}
-            <span class="video-pill-overlay" aria-hidden="true">▶ Video</span>
+          <div class="video-thumb-poster ${catCls}">
+            <div class="poster-logo-ring">
+              ${ceHtml(opts.fallbackEmojiId || "", opts.fallbackEmoji || "🎮", "tg-ce-banner")}
+            </div>
+            <span class="${pillCls}" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              <span>Demo</span>
+            </span>
           </div>`;
       }
       // External HTTPS videos load directly from their own CDN (0 bytes on Render) with preload="none".
@@ -754,10 +761,11 @@
     const mediaHtml = p.media_url && p.media_type !== "link"
       ? renderMediaEl(p.media_url, p.media_type, "", {
           alt: p.name,
+          cat: p.type,
           fallbackEmojiId: p.emoji_id,
           fallbackEmoji: p.emoji_fallback || "🎮",
         })
-      : `<div class="spot-center-ce">${productCe(p, "tg-ce-banner")}</div>`;
+      : `<div class="video-thumb-poster poster-cat-${esc(p.type || "default")}"><div class="poster-logo-ring">${productCe(p, "tg-ce-banner")}</div></div>`;
     return `
       <div class="spotlight-card anim-item" style="--i:${i}" data-open-product="${p.id}" role="button" tabindex="0">
         <div class="spot-media">
@@ -816,10 +824,12 @@
     const mediaHtml = hasVisualMedia
       ? renderMediaEl(p.media_url, p.media_type, "", {
           alt: p.name,
+          cat: p.type,
+          pillPos: "top",
           fallbackEmojiId: p.emoji_id,
           fallbackEmoji: p.emoji_fallback || "🎮",
         })
-      : `<div class="banner-center-emoji">${productCe(p, "tg-ce-banner")}</div>`;
+      : `<div class="video-thumb-poster poster-cat-${esc(p.type || "default")}"><div class="poster-logo-ring">${productCe(p, "tg-ce-banner")}</div></div>`;
 
     return `
       <article class="product-card anim-item" style="--i:${i}" data-open-product="${p.id}">
