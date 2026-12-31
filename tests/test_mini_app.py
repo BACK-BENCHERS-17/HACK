@@ -626,6 +626,40 @@ class MiniAppHttpTests(unittest.TestCase):
             self.assertEqual(code, 413)
             self.assertEqual(json.loads(body)["code"], "VIDEO_TOO_LARGE")
 
+        # 4. Daily egress circuit breaker returns 429 before Free 5GB/mo can ever be exceeded
+        mini_app_api._reset_egress_guard_for_tests()
+        with patch.object(mini_app_api, "MAX_DAILY_PROXY_EGRESS_BYTES", 10):
+            mini_app_api._record_proxy_egress(20)
+            code, _, body = _req_full("GET", "/api/tg-media/product/44/demo")
+            self.assertEqual(code, 429)
+            self.assertEqual(json.loads(body)["code"], "EGRESS_GUARD")
+        mini_app_api._reset_egress_guard_for_tests()
+
+    def test_forbidden_does_not_retry_fallbacks_and_requirements_clean(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from telegram.error import Forbidden
+
+        fake_bot = types.SimpleNamespace(
+            send_video=AsyncMock(side_effect=Forbidden("bot was blocked by the user")),
+            send_message=AsyncMock(),
+        )
+        with self.assertRaises(Forbidden):
+            asyncio.run(
+                bot._send_media_message(
+                    fake_bot, 999, "Hello", None,
+                    media_url="https://example.com/v.mp4",
+                    media_type="video",
+                )
+            )
+        fake_bot.send_video.assert_awaited_once()
+        fake_bot.send_message.assert_not_awaited()
+
+        with open(os.path.join(os.path.dirname(os.path.dirname(__file__)), "requirements.txt"), encoding="utf-8") as fh:
+            req_txt = fh.read()
+        self.assertNotIn("pymongo[srv]", req_txt)
+        self.assertIn("pymongo", req_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 python-telegram-bot[job-queue]
 apscheduler
-pymongo[srv]
+pymongo
 dnspython
 python-dotenv
 qrcode[pil]

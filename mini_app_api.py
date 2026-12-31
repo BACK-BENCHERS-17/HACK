@@ -1032,6 +1032,66 @@ def _load_or_cache_tg_media(
         return None
 
 
+# ── Free-Tier Bandwidth & Abuse Guardrails ───────────────────────────────────
+_GUARD_LOCK = threading.Lock()
+_IP_MEDIA_HITS: Dict[str, List[float]] = {}
+_EGRESS_DAY: str = ""
+_EGRESS_BYTES_TODAY: int = 0
+MAX_DAILY_PROXY_EGRESS_BYTES = int(float(os.environ.get("MAX_DAILY_PROXY_EGRESS_MB", "100")) * 1024 * 1024)
+MAX_MEDIA_REQ_PER_MIN = int(os.environ.get("MAX_MEDIA_REQ_PER_MIN", "120"))
+
+
+def _reset_egress_guard_for_tests():
+    global _EGRESS_DAY, _EGRESS_BYTES_TODAY
+    with _GUARD_LOCK:
+        _IP_MEDIA_HITS.clear()
+        _EGRESS_DAY = ""
+        _EGRESS_BYTES_TODAY = 0
+
+
+def _client_ip(handler) -> str:
+    xff = str(handler.headers.get("X-Forwarded-For") or "").split(",", 1)[0].strip()
+    if xff:
+        return xff[:64]
+    addr = getattr(handler, "client_address", None)
+    return str(addr[0])[:64] if addr else "unknown"
+
+
+def _allow_media_request(handler) -> Tuple[bool, str]:
+    """Per-IP rate limit + hard daily proxy egress cap so Render Free 5GB/mo can never suspend."""
+    global _EGRESS_DAY, _EGRESS_BYTES_TODAY
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    now = time.monotonic()
+    ip = _client_ip(handler)
+    with _GUARD_LOCK:
+        if _EGRESS_DAY != today:
+            _EGRESS_DAY = today
+            _EGRESS_BYTES_TODAY = 0
+        if _EGRESS_BYTES_TODAY >= MAX_DAILY_PROXY_EGRESS_BYTES:
+            return False, "Daily Free-tier media limit reached. View media directly in Telegram."
+        if len(_IP_MEDIA_HITS) > 1000:
+            _IP_MEDIA_HITS.clear()
+        hits = [t for t in _IP_MEDIA_HITS.get(ip, []) if now - t < 60.0]
+        if len(hits) >= MAX_MEDIA_REQ_PER_MIN:
+            _IP_MEDIA_HITS[ip] = hits
+            return False, "Too many media requests. Please slow down."
+        hits.append(now)
+        _IP_MEDIA_HITS[ip] = hits
+    return True, ""
+
+
+def _record_proxy_egress(nbytes: int):
+    global _EGRESS_DAY, _EGRESS_BYTES_TODAY
+    if nbytes <= 0:
+        return
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with _GUARD_LOCK:
+        if _EGRESS_DAY != today:
+            _EGRESS_DAY = today
+            _EGRESS_BYTES_TODAY = 0
+        _EGRESS_BYTES_TODAY += int(nbytes)
+
+
 def _serve_file_with_range(handler, file_path_on_disk: str, content_type: str, *, etag_seed: str = "") -> bool:
     """Serve a local file with RFC-7233 byte-range (206 Partial Content), ETag & 304 caching."""
     try:
@@ -1090,6 +1150,7 @@ def _serve_file_with_range(handler, file_path_on_disk: str, content_type: str, *
     handler.end_headers()
 
     if handler.command.upper() != "HEAD" and length > 0:
+        sent = 0
         try:
             with open(file_path_on_disk, "rb") as f:
                 f.seek(start)
@@ -1099,9 +1160,11 @@ def _serve_file_with_range(handler, file_path_on_disk: str, content_type: str, *
                     if not chunk:
                         break
                     handler.wfile.write(chunk)
+                    sent += len(chunk)
                     remaining -= len(chunk)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
+        _record_proxy_egress(sent)
     return True
 
 
@@ -1762,6 +1825,10 @@ def handle_http_request(
 
         # ── Public: Telegram Media Proxy (photos, videos, GIFs, demos) ──
         if raw_path.startswith("/api/tg-media/") and method in ("GET", "HEAD"):
+            ok_guard, guard_msg = _allow_media_request(handler)
+            if not ok_guard:
+                _json_response(handler, 429, {"ok": False, "code": "EGRESS_GUARD", "error": guard_msg})
+                return True
             parts = [p for p in raw_path[len("/api/tg-media/"):].split("/") if p]
             if len(parts) == 3 and parts[0] == "product" and parts[2] in ("media", "demo"):
                 try:
@@ -1795,6 +1862,10 @@ def handle_http_request(
 
         # ── Public: Telegram Custom Emoji Proxy (allowlisted & cached) ──
         if raw_path.startswith("/api/custom-emoji/") and method in ("GET", "HEAD"):
+            ok_guard, guard_msg = _allow_media_request(handler)
+            if not ok_guard:
+                _json_response(handler, 429, {"ok": False, "code": "EGRESS_GUARD", "error": guard_msg})
+                return True
             eid = raw_path[len("/api/custom-emoji/"):].strip("/")
             if not _EMOJI_ID_RE.match(eid):
                 _json_response(handler, 400, {"ok": False, "error": "Invalid emoji ID."})
@@ -1846,6 +1917,7 @@ def handle_http_request(
             handler.end_headers()
             if handler.command != "HEAD":
                 handler.wfile.write(body)
+                _record_proxy_egress(len(body))
             return True
 
         # ── Public: Batch Custom Emoji Manifest ─────────────────────────

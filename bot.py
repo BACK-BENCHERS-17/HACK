@@ -50,7 +50,13 @@ from telegram import (
 )
 import mini_app_api
 from telegram.constants import ParseMode, ChatAction
-from telegram.error import BadRequest, Conflict, NetworkError, RetryAfter, TelegramError
+from telegram.error import BadRequest, Conflict, Forbidden, NetworkError, RetryAfter, TelegramError
+import warnings
+try:
+    from telegram.warnings import PTBUserWarning
+    warnings.filterwarnings("ignore", message=r"If 'per_message=False'", category=PTBUserWarning)
+except Exception:
+    pass
 from telegram.request import HTTPXRequest
 from telegram.ext import (
     Application,
@@ -1167,6 +1173,8 @@ async def _send_media_message(
                 bot_client, chat_id, m_url, text, reply_markup,
                 message_effect_id=message_effect_id, **kwargs,
             )
+        except Forbidden:
+            raise
         except Exception as exc:
             logger.warning("Failed to send link preview (%s); falling back to text.", type(exc).__name__)
             return await _send_text_with_optional_effect(
@@ -1207,6 +1215,9 @@ async def _send_media_message(
                 message_effect_id=message_effect_id,
                 link_preview_options=link_preview_options, **kwargs,
             )
+    except Forbidden:
+        # User blocked the bot / deactivated account — NEVER waste fallback API calls!
+        raise
     except Exception as exc:
         logger.warning("Failed to send %s media (%s); trying fallback.", m_type, type(exc).__name__)
         # If the failed media was an HTTP URL, render it as an invisible top preview!
@@ -2666,6 +2677,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 if getattr(sent_setup, "message_id", None):
                     await _pin_message_safe(context.bot, chat_id, sent_setup.message_id, disable_notification=True)
+            except Forbidden:
+                logger.debug("First-start skipped: user %s blocked the bot.", user.id)
+                return
             except Exception as exc:
                 logger.warning("First-start setup video send failed (%s).", type(exc).__name__)
 
@@ -2673,16 +2687,19 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     start_media_type = await db.get_setting("start_media_type", None)
 
     if _is_valid_media(start_media_url, start_media_type) and getattr(context, "bot", None) is not None:
-        await _send_media_message(
-            context.bot,
-            chat_id,
-            welcome,
-            kb,
-            media_url=start_media_url,
-            media_type=start_media_type,
-            header_text=f"<blockquote><b>{ce('store')} HACK STORE</b></blockquote>",
-            message_effect_id=effect_id,
-        )
+        try:
+            await _send_media_message(
+                context.bot,
+                chat_id,
+                welcome,
+                kb,
+                media_url=start_media_url,
+                media_type=start_media_type,
+                header_text=f"<blockquote><b>{ce('store')} HACK STORE</b></blockquote>",
+                message_effect_id=effect_id,
+            )
+        except Forbidden:
+            logger.debug("Start welcome skipped: user %s blocked the bot.", user.id)
         return
 
     if effect_id:
@@ -7208,6 +7225,14 @@ def main(polling_lease=None):
         if isinstance(error, (Conflict, PollingLeaseLost)):
             mark_polling_conflict(error)
             return
+        if isinstance(error, Forbidden):
+            logger.debug("Ignored Forbidden Telegram update: %s", error)
+            return
+        if isinstance(error, BadRequest):
+            low = str(error).lower()
+            if "query is too old" in low or "message is not modified" in low or "chat not found" in low:
+                logger.debug("Ignored benign BadRequest: %s", error)
+                return
         logger.error("Unhandled Telegram application error: %s", error)
 
     # PTB forwards polling errors to application error handlers. The
