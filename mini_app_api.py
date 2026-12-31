@@ -63,11 +63,14 @@ _BLOCKQUOTE_OPEN_RE = re.compile(r"<blockquote\b[^>]*>", re.I)
 
 _EMOJI_CACHE_LOCK = threading.Lock()
 _EMOJI_CACHE: Dict[str, Tuple[str, bytes, str]] = {}  # id -> (format, bytes, content_type)
+_EMOJI_GZ_CACHE: Dict[str, bytes] = {}                # id -> pre-gzipped payload for .tgs JSON
 _EMOJI_THUMB_CACHE: Dict[str, Tuple[str, bytes, str]] = {}  # id -> webp thumb fallback
 _EMOJI_NEG_CACHE: Dict[str, float] = {}             # id -> monotonic expiry
 _EMOJI_ALLOWLIST_CACHE: Tuple[float, Set[str]] = (0.0, set())
 _TG_FILE_PATH_CACHE: Dict[str, Tuple[float, str, str]] = {}  # file_id -> (expires_at, file_path, content_type)
 _TG_FILE_PATH_TTL = 2700.0  # 45 minutes (Telegram file_path valid ~1h)
+_STATIC_CACHE_LOCK = threading.Lock()
+_STATIC_CACHE: Dict[str, Tuple[float, int, bytes, Optional[bytes], str, str]] = {}  # target -> (mtime, size, raw, gz, mime, etag)
 _TG_SESSION = requests.Session()
 _TG_SESSION.headers.update({"User-Agent": "HackStoreMiniApp/1.0"})
 
@@ -77,6 +80,7 @@ def clear_emoji_caches():
     global _EMOJI_ALLOWLIST_CACHE
     with _EMOJI_CACHE_LOCK:
         _EMOJI_CACHE.clear()
+        _EMOJI_GZ_CACHE.clear()
         _EMOJI_THUMB_CACHE.clear()
         _EMOJI_NEG_CACHE.clear()
         _TG_FILE_PATH_CACHE.clear()
@@ -388,7 +392,15 @@ def _store_emoji_cache(emoji_id: str, fmt: str, data: bytes, content_type: str, 
         if len(_EMOJI_CACHE) >= MAX_CUSTOM_EMOJI_CACHE and emoji_id not in _EMOJI_CACHE:
             oldest = next(iter(_EMOJI_CACHE))
             _EMOJI_CACHE.pop(oldest, None)
+            _EMOJI_GZ_CACHE.pop(oldest, None)
         _EMOJI_CACHE[emoji_id] = (fmt, data, content_type)
+        if fmt == "tgs" and len(data) >= 256:
+            try:
+                _EMOJI_GZ_CACHE[emoji_id] = gzip.compress(data, compresslevel=6)
+            except Exception:
+                _EMOJI_GZ_CACHE.pop(emoji_id, None)
+        else:
+            _EMOJI_GZ_CACHE.pop(emoji_id, None)
         _EMOJI_NEG_CACHE.pop(emoji_id, None)
     if persist and _EMOJI_ID_RE.match(emoji_id):
         try:
@@ -654,7 +666,7 @@ def verify_telegram_init_data(
     return parsed_user
 
 
-def _json_response(handler, status: int, payload: Dict[str, Any]):
+def _json_response(handler, status: int, payload: Dict[str, Any], cache_control: str = "no-store"):
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     accept_enc = str(handler.headers.get("Accept-Encoding") or "").lower()
     use_gz = "gzip" in accept_enc and len(raw) >= 1024
@@ -663,17 +675,52 @@ def _json_response(handler, status: int, payload: Dict[str, Any]):
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     if use_gz:
         handler.send_header("Content-Encoding", "gzip")
+        handler.send_header("Vary", "Accept-Encoding")
     handler.send_header("Content-Length", str(len(body)))
-    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Cache-Control", cache_control)
     handler.send_header("X-Content-Type-Options", "nosniff")
     handler.end_headers()
     if handler.command != "HEAD":
         handler.wfile.write(body)
 
 
-def _bytes_response(handler, status: int, body: bytes, content_type: str, cache_control: str = "no-store"):
+def _etag_matches(handler, etag: str) -> bool:
+    inm = str(handler.headers.get("If-None-Match") or "").strip()
+    if not inm:
+        return False
+    if inm == "*":
+        return True
+    tags = [t.strip() for t in inm.split(",")]
+    return etag in tags or f"W/{etag}" in tags
+
+
+def _bytes_response(
+    handler,
+    status: int,
+    body: bytes,
+    content_type: str,
+    cache_control: str = "no-store",
+    *,
+    etag: Optional[str] = None,
+    content_encoding: Optional[str] = None,
+    vary: Optional[str] = None,
+):
+    if etag and status == 200 and _etag_matches(handler, etag):
+        handler.send_response(304)
+        handler.send_header("ETag", etag)
+        handler.send_header("Cache-Control", cache_control)
+        if vary:
+            handler.send_header("Vary", vary)
+        handler.end_headers()
+        return
     handler.send_response(status)
     handler.send_header("Content-Type", content_type)
+    if content_encoding:
+        handler.send_header("Content-Encoding", content_encoding)
+    if vary:
+        handler.send_header("Vary", vary)
+    if etag:
+        handler.send_header("ETag", etag)
     handler.send_header("Content-Length", str(len(body)))
     handler.send_header("Cache-Control", cache_control)
     handler.send_header("X-Content-Type-Options", "nosniff")
@@ -883,7 +930,9 @@ def _guess_tg_media_mime(file_path: str, media_type: str = "") -> str:
 
 
 MEDIA_DISK_CACHE_DIR = os.path.join(tempfile.gettempdir(), "hack_store_media_cache")
-MAX_MEDIA_CACHE_BYTES = 8 * 1024 * 1024  # 8 MB cap keeps Render Free 512MB tmpfs lean
+MAX_MEDIA_CACHE_BYTES = int(os.environ.get("MAX_PROXY_MEDIA_BYTES", str(4 * 1024 * 1024)))
+MAX_PROXY_VIDEO_BYTES = int(os.environ.get("MAX_PROXY_VIDEO_BYTES", str(2 * 1024 * 1024)))
+ALLOW_RENDER_VIDEO_PROXY = os.environ.get("ALLOW_RENDER_VIDEO_PROXY", "0").strip().lower() in ("1", "true", "yes")
 _MEDIA_CACHE_LOCK = threading.Lock()
 
 
@@ -895,21 +944,30 @@ def _media_cache_paths(file_id: str) -> Tuple[str, str]:
     )
 
 
-def _load_or_cache_tg_media(file_id: str, file_path: str, fallback_ct: str, bot_token: str) -> Optional[Tuple[str, str]]:
-    """Download Telegram media (<=16MB) to temp disk so we can serve rock-solid HTTP 206 Ranges."""
+def _load_or_cache_tg_media(
+    file_id: str,
+    file_path: str,
+    fallback_ct: str,
+    bot_token: str,
+    *,
+    max_bytes: Optional[int] = None,
+) -> Optional[Tuple[str, str]]:
+    """Download Telegram media (bounded) to temp disk so we serve cached HTTP 206 Ranges without burning egress."""
+    cap = max_bytes if max_bytes is not None else MAX_MEDIA_CACHE_BYTES
     bin_path, meta_path = _media_cache_paths(file_id)
     if os.path.isfile(bin_path) and os.path.isfile(meta_path):
         try:
             with open(meta_path, "r", encoding="utf-8") as mf:
                 ct = mf.read().strip() or fallback_ct
-            if os.path.getsize(bin_path) > 0:
+            sz = os.path.getsize(bin_path)
+            if 0 < sz <= cap:
                 return bin_path, ct
         except OSError:
             pass
 
     url = f"https://api.telegram.org/file/bot{bot_token}/{quote(file_path)}"
     try:
-        with _TG_SESSION.get(url, stream=True, timeout=(6.0, 25.0)) as resp:
+        with _TG_SESSION.get(url, stream=True, timeout=(6.0, 20.0)) as resp:
             if resp.status_code != 200:
                 with _EMOJI_CACHE_LOCK:
                     _TG_FILE_PATH_CACHE.pop(str(file_id or "").strip(), None)
@@ -922,20 +980,19 @@ def _load_or_cache_tg_media(file_id: str, file_path: str, fallback_ct: str, bot_
             else:
                 ct = ct_hdr
             cl_hdr = resp.headers.get("Content-Length")
-            if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > MAX_MEDIA_CACHE_BYTES:
+            if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > cap:
                 return None
             with _MEDIA_CACHE_LOCK:
                 os.makedirs(MEDIA_DISK_CACHE_DIR, exist_ok=True)
-                # Keep temp cache bounded (~24 files)
                 try:
                     bins = [
                         os.path.join(MEDIA_DISK_CACHE_DIR, f)
                         for f in os.listdir(MEDIA_DISK_CACHE_DIR)
                         if f.endswith(".bin")
                     ]
-                    if len(bins) >= 8:
+                    if len(bins) >= 12:
                         bins.sort(key=lambda p: os.path.getmtime(p))
-                        for old in bins[: len(bins) - 6]:
+                        for old in bins[: len(bins) - 10]:
                             try:
                                 os.remove(old)
                                 mp = old[:-4] + ".meta"
@@ -952,7 +1009,7 @@ def _load_or_cache_tg_media(file_id: str, file_path: str, fallback_ct: str, bot_
                         if not chunk:
                             continue
                         total += len(chunk)
-                        if total > MAX_MEDIA_CACHE_BYTES:
+                        if total > cap:
                             out.close()
                             try:
                                 os.remove(tmp_path)
@@ -975,15 +1032,26 @@ def _load_or_cache_tg_media(file_id: str, file_path: str, fallback_ct: str, bot_
         return None
 
 
-def _serve_file_with_range(handler, file_path_on_disk: str, content_type: str) -> bool:
-    """Serve a local file with full RFC-7233 byte-range (206 Partial Content) support."""
+def _serve_file_with_range(handler, file_path_on_disk: str, content_type: str, *, etag_seed: str = "") -> bool:
+    """Serve a local file with RFC-7233 byte-range (206 Partial Content), ETag & 304 caching."""
     try:
-        total_size = os.path.getsize(file_path_on_disk)
+        st = os.stat(file_path_on_disk)
+        total_size = st.st_size
     except OSError:
         _json_response(handler, 404, {"ok": False, "error": "Media unavailable."})
         return True
 
+    etag = f'"{hashlib.sha1(f"{etag_seed}:{total_size}".encode("utf-8")).hexdigest()[:16]}"'
+    cache_hdr = "public, max-age=86400, stale-while-revalidate=604800"
     range_hdr = (handler.headers.get("Range") or "").strip()
+
+    if not range_hdr and _etag_matches(handler, etag):
+        handler.send_response(304)
+        handler.send_header("ETag", etag)
+        handler.send_header("Cache-Control", cache_hdr)
+        handler.end_headers()
+        return True
+
     start = 0
     end = total_size - 1
     status = 200
@@ -1013,10 +1081,11 @@ def _serve_file_with_range(handler, file_path_on_disk: str, content_type: str) -
     handler.send_header("Content-Type", content_type)
     handler.send_header("Accept-Ranges", "bytes")
     handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.send_header("ETag", etag)
     handler.send_header("Content-Length", str(length))
     if status == 206:
         handler.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
-    handler.send_header("Cache-Control", "public, max-age=3600")
+    handler.send_header("Cache-Control", cache_hdr)
     handler.send_header("X-Content-Type-Options", "nosniff")
     handler.end_headers()
 
@@ -1063,64 +1132,45 @@ def _resolve_tg_file_path(file_id: str, bot_token: str, media_type: str = "") ->
 
 
 def _stream_tg_media_response(handler, file_id: str, bot_token: str, media_type: str = "") -> bool:
-    """Serve a Telegram file_id safely with guaranteed HTTP 206 Range support for iOS/Android <video>."""
+    """Serve bounded cached Telegram media (photos/tiny clips). NEVER re-stream huge videos through Render!"""
+    mtype_low = str(media_type or "").strip().lower()
+    is_video = mtype_low in ("video", "animation")
+
+    # Render Free egress guard: block unbounded inline video streaming by default.
+    if is_video and not ALLOW_RENDER_VIDEO_PROXY:
+        _json_response(handler, 413, {
+            "ok": False,
+            "code": "VIDEO_TOO_LARGE",
+            "error": "Watch this video directly in Telegram (HD, zero buffering).",
+        }, cache_control="public, max-age=3600")
+        return True
+
     resolved = _resolve_tg_file_path(file_id, bot_token, media_type=media_type)
     if not resolved:
         _json_response(handler, 404, {"ok": False, "error": "Media unavailable."})
         return True
     file_path, fallback_ct = resolved
+    is_video = is_video or fallback_ct.startswith("video/")
+    cap = MAX_PROXY_VIDEO_BYTES if is_video else MAX_MEDIA_CACHE_BYTES
 
-    # Fast path: cache <=16MB Telegram media on temp disk for guaranteed RFC-7233 206 Ranges
-    cached = _load_or_cache_tg_media(file_id, file_path, fallback_ct, bot_token)
+    if is_video and not ALLOW_RENDER_VIDEO_PROXY:
+        _json_response(handler, 413, {
+            "ok": False,
+            "code": "VIDEO_TOO_LARGE",
+            "error": "Watch this video directly in Telegram (HD, zero buffering).",
+        }, cache_control="public, max-age=3600")
+        return True
+
+    cached = _load_or_cache_tg_media(file_id, file_path, fallback_ct, bot_token, max_bytes=cap)
     if cached:
         disk_path, ct = cached
-        return _serve_file_with_range(handler, disk_path, ct)
+        return _serve_file_with_range(handler, disk_path, ct, etag_seed=file_id)
 
-    url = f"https://api.telegram.org/file/bot{bot_token}/{quote(file_path)}"
-    req_headers: Dict[str, str] = {}
-    range_hdr = handler.headers.get("Range")
-    if range_hdr and re.fullmatch(r"bytes=\d*-\d*", range_hdr.strip()):
-        req_headers["Range"] = range_hdr.strip()
-    try:
-        with _TG_SESSION.get(url, headers=req_headers, stream=True, timeout=(6.0, 20.0)) as resp:
-            if resp.status_code not in (200, 206):
-                # File path may have expired; clear cache once
-                with _EMOJI_CACHE_LOCK:
-                    _TG_FILE_PATH_CACHE.pop(str(file_id or "").strip(), None)
-                _json_response(handler, 404, {"ok": False, "error": "Media not found."})
-                return True
-            ct = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-            if not ct or ct in ("application/octet-stream", "binary/octet-stream", "application/binary"):
-                ct = fallback_ct
-            elif media_type in ("video", "animation") and ct == "video/quicktime":
-                # Keep container hint compatible with Android/iOS inline <video>
-                ct = "video/mp4"
-            handler.send_response(resp.status_code)
-            handler.send_header("Content-Type", ct)
-            handler.send_header("Accept-Ranges", "bytes")
-            handler.send_header("Access-Control-Allow-Origin", "*")
-            cl = resp.headers.get("Content-Length")
-            if cl:
-                handler.send_header("Content-Length", cl)
-            cr = resp.headers.get("Content-Range")
-            if cr:
-                handler.send_header("Content-Range", cr)
-            handler.send_header("Cache-Control", "public, max-age=3600")
-            handler.send_header("X-Content-Type-Options", "nosniff")
-            handler.end_headers()
-            if handler.command != "HEAD":
-                for chunk in resp.iter_content(chunk_size=65536):
-                    if chunk:
-                        try:
-                            handler.wfile.write(chunk)
-                        except (BrokenPipeError, ConnectionResetError, TimeoutError):
-                            break
-    except Exception as exc:
-        logger.debug("Telegram media stream skipped (%s).", type(exc).__name__)
-        try:
-            _json_response(handler, 502, {"ok": False, "error": "Could not load media."})
-        except Exception:
-            pass
+    _json_response(handler, 413, {
+        "ok": False,
+        "code": "VIDEO_TOO_LARGE" if is_video else "MEDIA_TOO_LARGE",
+        "error": "Media exceeds Free-tier proxy limit. Open in Telegram to view full quality.",
+    }, cache_control="public, max-age=1800")
     return True
 
 
@@ -1413,22 +1463,52 @@ def _serve_static(handler, rel_path: str) -> bool:
     if not os.path.isfile(target):
         return False
     ext = os.path.splitext(target)[1].lower()
-    mime = {
-        ".html": "text/html; charset=utf-8",
-        ".css": "text/css; charset=utf-8",
-        ".js": "application/javascript; charset=utf-8",
-        ".json": "application/json; charset=utf-8",
-        ".svg": "image/svg+xml",
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".webp": "image/webp",
-        ".ico": "image/x-icon",
-    }.get(ext) or (mimetypes.guess_type(target)[0] or "application/octet-stream")
-    with open(target, "rb") as fh:
-        content = fh.read()
-    cache = "no-store" if ext in (".html", ".js", ".css") else "public, max-age=300"
-    _bytes_response(handler, 200, content, mime, cache_control=cache)
+    st = os.stat(target)
+    with _STATIC_CACHE_LOCK:
+        hit = _STATIC_CACHE.get(target)
+    if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+        _, _, content, gz_content, mime, etag = hit
+    else:
+        mime = {
+            ".html": "text/html; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".svg": "image/svg+xml",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".ico": "image/x-icon",
+        }.get(ext) or (mimetypes.guess_type(target)[0] or "application/octet-stream")
+        with open(target, "rb") as fh:
+            content = fh.read()
+        gz_content = None
+        if ext in (".html", ".css", ".js", ".json", ".svg") and len(content) >= 512:
+            gz_content = gzip.compress(content, compresslevel=6)
+        etag = f'"{hashlib.sha1(content).hexdigest()[:16]}"'
+        with _STATIC_CACHE_LOCK:
+            _STATIC_CACHE[target] = (st.st_mtime, st.st_size, content, gz_content, mime, etag)
+
+    if ext in (".js", ".css"):
+        cache = "public, max-age=604800, immutable"
+    elif ext == ".html":
+        cache = "public, max-age=300, stale-while-revalidate=600"
+    else:
+        cache = "public, max-age=2592000, immutable"
+
+    accept_enc = str(handler.headers.get("Accept-Encoding") or "").lower()
+    use_gz = bool(gz_content is not None and "gzip" in accept_enc)
+    _bytes_response(
+        handler,
+        200,
+        gz_content if use_gz else content,
+        mime,
+        cache_control=cache,
+        etag=etag,
+        content_encoding="gzip" if use_gz else None,
+        vary="Accept-Encoding" if gz_content is not None else None,
+    )
     return True
 
 
@@ -1593,7 +1673,7 @@ def handle_http_request(
             with _PERF_LOCK:
                 hit = _BOOTSTRAP_CACHE.get(cache_k)
                 if hit and hit[0] > now_m:
-                    _json_response(handler, 200, hit[1])
+                    _json_response(handler, 200, hit[1], cache_control="public, max-age=30, stale-while-revalidate=120")
                     return True
 
             s_map = _get_all_settings_cached(mongo_db, ttl=15.0)
@@ -1677,7 +1757,7 @@ def handle_http_request(
             }
             with _PERF_LOCK:
                 _BOOTSTRAP_CACHE[cache_k] = (now_m + 15.0, payload_bs)
-            _json_response(handler, 200, payload_bs)
+            _json_response(handler, 200, payload_bs, cache_control="public, max-age=30, stale-while-revalidate=120")
             return True
 
         # ── Public: Telegram Media Proxy (photos, videos, GIFs, demos) ──
@@ -1732,15 +1812,40 @@ def handle_http_request(
                 _json_response(handler, 404, {"ok": False, "error": "Emoji asset unavailable."})
                 return True
             fmt, raw_bytes, content_type = asset
+            etag = f'"{hashlib.sha1(raw_bytes).hexdigest()[:16]}"'
+            cache_hdr = "public, max-age=2592000, immutable"
+            if _etag_matches(handler, etag):
+                handler.send_response(304)
+                handler.send_header("ETag", etag)
+                handler.send_header("Cache-Control", cache_hdr)
+                handler.end_headers()
+                return True
+            accept_enc = str(handler.headers.get("Accept-Encoding") or "").lower()
+            gz_bytes = None
+            if fmt == "tgs" and "gzip" in accept_enc:
+                with _EMOJI_CACHE_LOCK:
+                    gz_bytes = _EMOJI_GZ_CACHE.get(eid)
+                if gz_bytes is None and len(raw_bytes) >= 256:
+                    try:
+                        gz_bytes = gzip.compress(raw_bytes, compresslevel=6)
+                        with _EMOJI_CACHE_LOCK:
+                            _EMOJI_GZ_CACHE[eid] = gz_bytes
+                    except Exception:
+                        gz_bytes = None
+            body = gz_bytes if gz_bytes is not None else raw_bytes
             handler.send_response(200)
             handler.send_header("Content-Type", content_type)
-            handler.send_header("Content-Length", str(len(raw_bytes)))
+            if gz_bytes is not None:
+                handler.send_header("Content-Encoding", "gzip")
+                handler.send_header("Vary", "Accept-Encoding")
+            handler.send_header("ETag", etag)
+            handler.send_header("Content-Length", str(len(body)))
             handler.send_header("X-Emoji-Format", fmt)
-            handler.send_header("Cache-Control", "public, max-age=86400, immutable")
+            handler.send_header("Cache-Control", cache_hdr)
             handler.send_header("X-Content-Type-Options", "nosniff")
             handler.end_headers()
             if handler.command != "HEAD":
-                handler.wfile.write(raw_bytes)
+                handler.wfile.write(body)
             return True
 
         # ── Public: Batch Custom Emoji Manifest ─────────────────────────
@@ -1781,7 +1886,7 @@ def handle_http_request(
                 "ok": True,
                 "category": _normalize_category(category),
                 "items": items,
-            })
+            }, cache_control="public, max-age=30, stale-while-revalidate=120")
             return True
 
         # ── Public: Live Stock (reuses cached catalog!) ─────────────────
@@ -1845,7 +1950,7 @@ def handle_http_request(
                 ]
                 with _PERF_LOCK:
                     _LEADERBOARD_CACHE[lk] = (now_m + 60.0, leaders)
-            _json_response(handler, 200, {"ok": True, "items": leaders})
+            _json_response(handler, 200, {"ok": True, "items": leaders}, cache_control="public, max-age=60, stale-while-revalidate=300")
             return True
 
         # ── Authenticated: Me (zero redundant reseller query!) ──────────

@@ -266,6 +266,7 @@ class MiniAppVerificationTests(unittest.TestCase):
 
 class MiniAppHttpTests(unittest.TestCase):
     def setUp(self):
+        mini_app_api.invalidate_store_caches()
         self.mongo = FakeMongoDB()
         self.token = bot.BOT_TOKEN
         self.fake_db = types.SimpleNamespace(db=self.mongo)
@@ -559,6 +560,71 @@ class MiniAppHttpTests(unittest.TestCase):
         # Confirm streaming route returns 404 safely when product missing
         code, _, _ = self._req("GET", "/api/tg-media/product/999/demo")
         self.assertEqual(code, 404)
+
+    def test_bandwidth_saver_gzip_etag_and_video_proxy_guard(self):
+        import gzip as _gzip
+
+        def _req_full(method, path, extra_headers=None):
+            with patch.object(bot, "db", self.fake_db):
+                with bot.HealthServer(0) as server:
+                    conn = HTTPConnection("127.0.0.1", server.server.server_port, timeout=5)
+                    try:
+                        conn.request(method, path, headers=extra_headers or {})
+                        resp = conn.getresponse()
+                        data = resp.read()
+                        return resp.status, dict(resp.getheaders()), data
+                    finally:
+                        conn.close()
+
+        # 1. Static JS served gzipped with immutable cache + ETag + 304 Not Modified
+        code, hdrs, body = _req_full("GET", "/static/script.js", {"Accept-Encoding": "gzip"})
+        self.assertEqual(code, 200)
+        self.assertEqual(hdrs.get("Content-Encoding"), "gzip")
+        self.assertIn("immutable", hdrs.get("Cache-Control", ""))
+        etag = hdrs.get("ETag")
+        self.assertTrue(etag)
+        decompressed = _gzip.decompress(body).decode("utf-8")
+        self.assertNotIn('preload="auto"', decompressed)
+        self.assertNotIn("preloadCustomEmojis(preloadIds)", decompressed)
+
+        code304, _, body304 = _req_full("GET", "/static/script.js", {"If-None-Match": etag})
+        self.assertEqual(code304, 304)
+        self.assertEqual(body304, b"")
+
+        # 2. Custom emoji .tgs JSON served gzipped with 30-day immutable cache + 304
+        mini_app_api.clear_emoji_caches()
+        eid = bot.EMOJIS["fire"][1]
+        big_json = (b'{"v":"5.5.7","layers":[' + b'{"ty":1,"nm":"layer"},' * 30 + b'{}]}')
+
+        orig_handle = mini_app_api.handle_http_request
+        def wrapped_handle(handler, **kwargs):
+            kwargs["custom_emoji_fetcher"] = lambda ids: {eid: ("tgs", big_json, "application/json; charset=utf-8")}
+            return orig_handle(handler, **kwargs)
+
+        with patch.object(mini_app_api, "handle_http_request", side_effect=wrapped_handle):
+            code, hdrs, body = _req_full("GET", f"/api/custom-emoji/{eid}", {"Accept-Encoding": "gzip"})
+            self.assertEqual(code, 200)
+            self.assertEqual(hdrs.get("Content-Encoding"), "gzip")
+            self.assertLess(len(body), len(big_json))
+            self.assertIn("max-age=2592000", hdrs.get("Cache-Control", ""))
+            self.assertEqual(_gzip.decompress(body), big_json)
+            code_e304, _, _ = _req_full("GET", f"/api/custom-emoji/{eid}", {"If-None-Match": hdrs["ETag"]})
+            self.assertEqual(code_e304, 304)
+
+        # 3. Video proxy guard blocks unbounded video streaming with 413 VIDEO_TOO_LARGE
+        self.mongo.products.insert_one({
+            "_id": 44,
+            "name": "Big Video Panel",
+            "type": "root",
+            "description": "demo",
+            "is_active": 1,
+            "demo_url": "BAACAgUAAxkBAA_BIG_VID",
+            "demo_type": "video",
+        })
+        with patch.object(mini_app_api, "ALLOW_RENDER_VIDEO_PROXY", False):
+            code, _, body = _req_full("GET", "/api/tg-media/product/44/demo")
+            self.assertEqual(code, 413)
+            self.assertEqual(json.loads(body)["code"], "VIDEO_TOO_LARGE")
 
 
 if __name__ == "__main__":

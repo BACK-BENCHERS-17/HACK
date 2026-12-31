@@ -2566,6 +2566,69 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    # Deep links for zero-bandwidth HD video delivery via Telegram CDN!
+    start_arg = (context.args[0] if context.args else "").strip()
+    if start_arg == "setup":
+        setup_url = await db.get_setting("setup_video_url", None)
+        setup_type = await db.get_setting("setup_video_type", None)
+        if _is_valid_media(setup_url, setup_type):
+            setup_caption = await db.get_setting("setup_video_caption", None) or (
+                f"<blockquote><b>{ce('rocket')} QUICK SETUP GUIDE</b></blockquote>\n\n"
+                f"<i>Watch this video to learn how to buy, download APK &amp; activate your key!</i>"
+            )
+            setup_kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("Open Store", callback_data="user_buy_hack", icon_custom_emoji_id=EMOJIS["cart"][1], style="success")],
+            ])
+            await _send_media_message(
+                context.bot,
+                update.effective_chat.id if update.effective_chat else user.id,
+                setup_caption,
+                setup_kb,
+                media_url=setup_url,
+                media_type=setup_type,
+                header_text=f"<blockquote><b>{ce('rocket')} QUICK SETUP GUIDE</b></blockquote>",
+            )
+            return
+    elif start_arg.startswith("demo_"):
+        try:
+            demo_pid = int(start_arg.split("_", 1)[1])
+        except (IndexError, ValueError):
+            demo_pid = 0
+        if demo_pid > 0:
+            prod = await db.get_product(demo_pid)
+            if prod and _is_valid_media(prod.get("demo_url"), prod.get("demo_type")):
+                safe_name = html.escape(str(prod.get("name", "Panel")))
+                demo_caption = (
+                    f"<blockquote><b>{ce('rocket')} DEMO: {safe_name} {ce('sparkle')}</b>\n"
+                    f"<i>Watch the live preview above, then tap Buy Plans below!</i></blockquote>"
+                )
+                demo_btns = [[InlineKeyboardButton("Buy Plans", callback_data=f"buy_prod_{demo_pid}", icon_custom_emoji_id=EMOJIS["cart"][1], style="success")]]
+                apk = prod.get("download_link") or await db.get_setting("global_channel_link", "")
+                if _is_valid_http_url(apk):
+                    demo_btns[0].append(InlineKeyboardButton("Download APK", url=str(apk).strip(), icon_custom_emoji_id=EMOJIS["disk"][1], style="primary"))
+                await _send_media_message(
+                    context.bot,
+                    update.effective_chat.id if update.effective_chat else user.id,
+                    demo_caption,
+                    InlineKeyboardMarkup(demo_btns),
+                    media_url=prod.get("demo_url"),
+                    media_type=prod.get("demo_type"),
+                    header_text=f"<blockquote><b>{ce('rocket')} DEMO: {safe_name}</b></blockquote>",
+                )
+                return
+            elif prod and _is_valid_media(prod.get("media_url"), prod.get("media_type")):
+                safe_name = html.escape(str(prod.get("name", "Panel")))
+                await _send_media_message(
+                    context.bot,
+                    update.effective_chat.id if update.effective_chat else user.id,
+                    f"<blockquote><b>{ce('game')} {safe_name}</b></blockquote>",
+                    InlineKeyboardMarkup([[InlineKeyboardButton("Buy Plans", callback_data=f"buy_prod_{demo_pid}", icon_custom_emoji_id=EMOJIS["cart"][1], style="success")]]),
+                    media_url=prod.get("media_url"),
+                    media_type=prod.get("media_type"),
+                    header_text=f"<blockquote><b>{ce('game')} {safe_name}</b></blockquote>",
+                )
+                return
+
     bal = user_data.get("balance", 0) / 100
     welcome = _welcome_text(bal, first_name=user.first_name, user_id=user.id)
     kb = main_menu_kb()

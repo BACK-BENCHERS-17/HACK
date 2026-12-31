@@ -84,27 +84,72 @@
     return /\.(mp4|webm|mov|m4v)(\?|$)/i.test(String(url || ""));
   }
 
+  function botDeepLink(startParam) {
+    const uname = String((state.bootstrap && state.bootstrap.bot_username) || "IRFAN_PANEL_STORE_BOT").replace(/^@/, "");
+    return `https://t.me/${uname}?start=${encodeURIComponent(startParam)}`;
+  }
+
+  function buildStockFromProducts(items) {
+    const list = Array.isArray(items) ? items : [];
+    const cats = { root: { products: 0, keys: 0 }, nonroot: { products: 0, keys: 0 }, ios: { products: 0, keys: 0 }, pc: { products: 0, keys: 0 } };
+    let totalKeys = 0;
+    let autoPlans = 0;
+    for (const item of list) {
+      const targets = item.type === "both" ? ["root", "nonroot", "ios", "pc"] : [item.type];
+      for (const t of targets) {
+        if (cats[t]) {
+          cats[t].products += 1;
+          cats[t].keys += Number(item.total_stock || 0);
+        }
+      }
+      totalKeys += Number(item.total_stock || 0);
+      autoPlans += (item.plans || []).filter((pl) => pl.api_auto).length;
+    }
+    return { ok: true, categories: cats, total_products: list.length, total_keys: totalKeys, auto_api_plans: autoPlans, items: list };
+  }
+
   function renderMediaEl(url, mtype, cls = "", opts = {}) {
     const clean = safeUrl(url);
     if (!clean) return "";
+    const isProxied = clean.startsWith("/api/tg-media/");
     if (isVideoType(clean, mtype)) {
-      // #t=0.001 forces iOS WKWebView & Android WebView to paint the first frame instead of a black box
-      const playSrc = clean.includes("#") ? clean : `${clean}#t=0.001`;
-      const attrs = ['playsinline', 'webkit-playsinline', 'preload="auto"'];
-      if (opts.controls) attrs.push("controls");
-      if (opts.muted !== false) attrs.push("muted", "defaultMuted");
-      if (opts.loop !== false) attrs.push("loop");
-      if (opts.autoplay !== false) attrs.push("autoplay");
+      // Zero video egress on Render Free: NEVER auto-download/autoplay proxied videos!
+      if (isProxied) {
+        const tgLink = opts.tgStartParam ? botDeepLink(opts.tgStartParam) : "";
+        if (opts.sheetMode) {
+          return `
+            <div class="tg-video-card">
+              <div class="tg-video-icon">
+                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              </div>
+              <div class="tg-video-copy">
+                <strong>${esc(opts.alt || "HD Preview Video")}</strong>
+                <span>Streams instantly in Telegram (HD, zero lag)</span>
+              </div>
+              ${tgLink ? `<button class="btn btn-primary btn-sm" data-open-url="${esc(tgLink)}" type="button">Watch HD</button>` : ""}
+            </div>`;
+        }
+        return `
+          <div class="spot-center-ce video-thumb-poster">
+            ${ceHtml(opts.fallbackEmojiId || "", opts.fallbackEmoji || "🎮", "tg-ce-banner")}
+            <span class="video-pill-overlay" aria-hidden="true">▶ Video</span>
+          </div>`;
+      }
+      // External HTTPS videos load directly from their own CDN (0 bytes on Render) with preload="none".
+      const attrs = ['playsinline', 'webkit-playsinline', 'preload="none"'];
+      if (opts.controls !== false) attrs.push("controls");
+      if (opts.muted) attrs.push("muted", "defaultMuted");
+      if (opts.loop) attrs.push("loop");
       if (opts.fallbackEmojiId || opts.fallbackEmoji) {
         attrs.push(`data-vid-fb-id="${esc(opts.fallbackEmojiId || "")}"`);
         attrs.push(`data-vid-fb="${esc(opts.fallbackEmoji || "🎮")}"`);
       }
-      return `<video class="${cls}" src="${esc(playSrc)}" ${attrs.join(" ")}></video>`;
+      return `<video class="${cls}" src="${esc(clean)}" ${attrs.join(" ")}></video>`;
     }
     const fbAttrs = (opts.fallbackEmojiId || opts.fallbackEmoji)
       ? ` data-img-fb-id="${esc(opts.fallbackEmojiId || "")}" data-img-fb="${esc(opts.fallbackEmoji || "🎮")}"`
       : "";
-    return `<img class="${cls}" src="${esc(clean)}" alt="${esc(opts.alt || "Media")}" loading="${opts.eager ? "eager" : "lazy"}"${fbAttrs} />`;
+    return `<img class="${cls}" src="${esc(clean)}" alt="${esc(opts.alt || "Media")}" loading="${opts.eager ? "eager" : "lazy"}" decoding="async"${fbAttrs} />`;
   }
 
   // Mobile & Desktop WebViews: trigger autoplay, handle Range/codec errors, and auto-upgrade mislabeled video <img>
@@ -116,25 +161,12 @@
       const src = img.getAttribute("src") || "";
       if (!src.startsWith("/api/tg-media/") && !/\.(mp4|webm|mov|m4v)(\?|$)/i.test(src)) return;
       img.addEventListener("error", () => {
-        if (img.dataset.triedVideo === "1" || !img.parentElement) return;
-        const vid = document.createElement("video");
-        vid.className = img.className;
-        vid.src = src.includes("#") ? src : `${src}#t=0.001`;
-        vid.playsInline = true;
-        vid.setAttribute("playsinline", "");
-        vid.setAttribute("webkit-playsinline", "");
-        vid.setAttribute("preload", "auto");
-        vid.muted = true;
-        vid.defaultMuted = true;
-        vid.loop = true;
-        vid.autoplay = true;
-        vid.setAttribute("data-vid-fb-id", img.dataset.imgFbId || "");
-        vid.setAttribute("data-vid-fb", img.dataset.imgFb || "🎮");
-        if (img.classList.contains("sheet-media")) {
-          vid.setAttribute("controls", "");
-        }
-        img.replaceWith(vid);
-        activateVideos(vid.parentElement);
+        if (!img.parentElement) return;
+        const holder = document.createElement("div");
+        holder.className = "banner-center-emoji";
+        holder.innerHTML = ceHtml(img.dataset.imgFbId || "", img.dataset.imgFb || "🎮", "tg-ce-banner");
+        img.replaceWith(holder);
+        hydrateCustomEmojis(holder);
       }, { once: true });
     });
 
@@ -1191,7 +1223,10 @@
     if (p.media_url && p.media_type !== "link") {
       mediaBlock = renderMediaEl(p.media_url, p.media_type, "sheet-media", {
         controls: isVideoType(p.media_url, p.media_type),
-        muted: !isVideoType(p.media_url, p.media_type),
+        muted: false,
+        loop: false,
+        sheetMode: true,
+        tgStartParam: `demo_${p.id}`,
         alt: p.name,
         eager: true,
         fallbackEmojiId: p.emoji_id,
@@ -1437,7 +1472,8 @@
         controls: true,
         muted: false,
         loop: false,
-        autoplay: true,
+        sheetMode: true,
+        tgStartParam: `demo_${p.id}`,
         alt: `${p.name} demo`,
         eager: true,
       }),
@@ -1454,12 +1490,13 @@
           controls: true,
           muted: false,
           loop: false,
-          autoplay: true,
+          sheetMode: true,
+          tgStartParam: "setup",
           alt: "Setup Guide Video",
           eager: true,
         })
       : (guideLink && isVideoType(guideLink)
-          ? renderMediaEl(guideLink, "video", "sheet-media", { controls: true, muted: false, loop: false, autoplay: false })
+          ? renderMediaEl(guideLink, "video", "sheet-media", { controls: true, muted: false, loop: false, sheetMode: true })
           : "");
     openSheet({
       titleHtml: `${uiCe("rocket", "🚀", "tg-ce-md")}<span>Setup Guide</span>`,
@@ -1605,7 +1642,7 @@
           : state.allProducts.filter((p) => p.type === c || p.type === "both");
       }
       setActiveTab("store");
-      loadProducts().then(() => { if (state.tab === "store") render(); }).catch(() => {});
+      if (!state.allProducts.length) loadProducts().then(() => { if (state.tab === "store") render(); }).catch(() => {});
       return;
     }
     if (target.dataset.stockCat) {
@@ -1636,7 +1673,7 @@
         });
       }
       render();
-      loadProducts().then(() => { if (state.tab === "store") render(); }).catch(() => {});
+      if (!state.allProducts.length) loadProducts().then(() => { if (state.tab === "store") render(); }).catch(() => {});
       return;
     }
     if (target.dataset.selectPlan) {
@@ -1763,9 +1800,16 @@
     state.products = data.items || [];
     if ((state.category || "all") === "all" && !state.search.trim()) {
       state.allProducts = state.products.slice();
+      state.stock = buildStockFromProducts(state.allProducts);
     }
   }
-  async function loadStock() { state.stock = await api("/api/stock"); }
+  async function loadStock() {
+    if (state.allProducts.length) {
+      state.stock = buildStockFromProducts(state.allProducts);
+      return;
+    }
+    state.stock = await api("/api/stock");
+  }
   async function loadLeaderboard() {
     const data = await api("/api/leaderboard");
     state.leaderboard = data.items || [];
@@ -1826,40 +1870,45 @@
     ensureLottieLoaded();
     // Instant first paint from local cache (zero blank spinner on reopen!)
     let paintedFromCache = false;
+    let cacheAgeMs = Infinity;
     try {
       const cachedBs = JSON.parse(localStorage.getItem("hs_bs_v1") || "null");
       const cachedProds = JSON.parse(localStorage.getItem("hs_prods_v1") || "null");
+      const cachedAt = Number(localStorage.getItem("hs_cache_ts_v1") || "0");
+      if (cachedAt > 0) cacheAgeMs = Date.now() - cachedAt;
       if (cachedBs && cachedProds && Array.isArray(cachedProds)) {
         state.bootstrap = cachedBs;
         state.customEmojis = cachedBs.custom_emojis || {};
         state.allProducts = cachedProds;
         state.products = cachedProds.slice();
+        state.stock = buildStockFromProducts(state.allProducts);
         render();
         paintedFromCache = true;
       }
     } catch (_) {}
 
     try {
-      // Phase 1: refresh essential trio in parallel (fast cached backend!)
-      await Promise.all([
-        loadBootstrap(),
-        loadProducts(),
-        loadMe(),
-      ]);
-      try {
-        if (state.bootstrap) localStorage.setItem("hs_bs_v1", JSON.stringify(state.bootstrap));
-        if (state.allProducts.length) localStorage.setItem("hs_prods_v1", JSON.stringify(state.allProducts));
-      } catch (_) {}
+      // Phase 1: if cache is fresh (<45s), only refresh user /api/me to save Render bandwidth!
+      if (paintedFromCache && cacheAgeMs < 45000) {
+        await loadMe();
+      } else {
+        await Promise.all([
+          loadBootstrap(),
+          loadProducts(),
+          loadMe(),
+        ]);
+        try {
+          if (state.bootstrap) localStorage.setItem("hs_bs_v1", JSON.stringify(state.bootstrap));
+          if (state.allProducts.length) localStorage.setItem("hs_prods_v1", JSON.stringify(state.allProducts));
+          localStorage.setItem("hs_cache_ts_v1", String(Date.now()));
+        } catch (_) {}
+      }
       render();
       handleStartParam();
 
-      // Phase 2: secondary data + emoji preload in background (non-blocking)
-      const preloadIds = (state.bootstrap && state.bootstrap.preload_emoji_ids) || [];
-      if (preloadIds.length) {
-        preloadCustomEmojis(preloadIds).catch(() => {});
-      }
+      // Phase 2: secondary data in background (zero blind 48-emoji preload & zero duplicate /api/stock call!)
+      state.stock = buildStockFromProducts(state.allProducts);
       Promise.allSettled([
-        loadStock(),
         loadLeaderboard(),
         loadKeys(),
       ]).then(() => {

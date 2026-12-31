@@ -1678,3 +1678,58 @@ select.field-input { appearance: auto; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* Zero-egress HD Telegram video poster & card */
+.video-thumb-poster { position: relative; }
+.video-pill-overlay {
+  position: absolute;
+  bottom: 8px;
+  right: 8px;
+  background: rgba(12, 16, 22, 0.82);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  backdrop-filter: blur(6px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+.tg-video-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 14px;
+  margin-bottom: 12px;
+  background: linear-gradient(135deg, rgba(46, 166, 255, 0.14), rgba(18, 24, 33, 0.92));
+  border: 1px solid rgba(46, 166, 255, 0.28);
+  border-radius: 14px;
+}
+.tg-video-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--primary);
+  color: var(--on-primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.tg-video-icon svg { width: 16px; height: 16px; margin-left: 2px; }
+.tg-video-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.tg-video-copy strong {
+  font-size: 13.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tg-video-copy span {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
