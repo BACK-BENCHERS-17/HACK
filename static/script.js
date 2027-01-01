@@ -716,6 +716,12 @@
     if (b) {
       $("brand-name").textContent = b.brand_name || "Hack Store";
       document.title = b.brand_name || "Hack Store";
+      const brandMark = $("brand-mark-icon");
+      if (brandMark && !brandMark.dataset.ceBound) {
+        brandMark.dataset.ceBound = "1";
+        brandMark.innerHTML = uiCe("store", "🏪", "tg-ce-md");
+        hydrateCustomEmojis(brandMark);
+      }
       const pill = $("store-status-pill");
       const txt = $("store-status-text");
       if (b.maintenance_mode) {
@@ -777,7 +783,7 @@
         </div>
         <div class="spot-body">
           <div class="spot-info">
-            <div class="spot-title"><span>${esc(p.name)}</span></div>
+            <div class="spot-title">${productCe(p, "tg-ce-sm")}<span>${esc(p.name)}</span></div>
             <div class="spot-sub">${p.plans.length} plan${p.plans.length === 1 ? "" : "s"}</div>
           </div>
           <span class="spot-price">${esc(priceText)}</span>
@@ -843,6 +849,7 @@
         <div class="product-body">
           <div class="product-head">
             <div class="product-name">
+              ${productCe(p, "tg-ce-sm")}
               <span class="product-name-text">${esc(p.name)}</span>
             </div>
             <div class="product-price">${esc(priceText)}</div>
@@ -863,16 +870,16 @@
   function categoryPillsHtml(activeCat, isJump = false) {
     const attr = isJump ? "data-cat-jump" : "data-cat-filter";
     const pills = [
-      ["all", "All"],
-      ["root", "Root"],
-      ["nonroot", "Non-Root"],
-      ["ios", "iOS"],
-      ["pc", "PC"],
+      ["all", "All", "sparkle", "✨"],
+      ["root", "Root", "shield", "🛡"],
+      ["nonroot", "Non-Root", "mobile", "📱"],
+      ["ios", "iOS", "apple", "🍏"],
+      ["pc", "PC", "globe", "🌐"],
     ];
     return `
       <div class="chips-row">
-        ${pills.map(([k, lbl]) => `
-          <button class="chip-btn ${activeCat === k ? "active" : ""}" ${attr}="${k}" type="button">${lbl}</button>
+        ${pills.map(([k, lbl, ek, fb]) => `
+          <button class="chip-btn ${activeCat === k ? "active" : ""}" ${attr}="${k}" type="button">${uiCe(ek, fb, "tg-ce-xs")}<span>${lbl}</span></button>
         `).join("")}
       </div>`;
   }
@@ -894,19 +901,19 @@
 
       ${spotlight.length ? `
         <div class="section-head" style="margin-top:4px;">
-          <h2 class="section-label">Featured</h2>
+          <h2 class="section-label">${uiCe("fire", "🔥", "tg-ce-sm")}<span>Featured</span></h2>
           <button class="section-link" data-action="go-store" type="button">See all</button>
         </div>
         <div class="spotlight-track">${spotlight.map(spotlightCardHtml).join("")}</div>` : ""}
 
       <div class="live-strip anim-item" style="--i:1">
-        <div class="live-stat"><strong class="num">${Number(stats.products || 0)}</strong><span>Panels</span></div>
-        <div class="live-stat"><strong class="num">${Number(stats.available_keys || 0)}</strong><span>Keys Ready</span></div>
-        <div class="live-stat"><strong class="num">${Number(stats.users || 0)}</strong><span>Members</span></div>
+        <div class="live-stat"><div class="live-stat-top">${uiCe("game", "🎮", "tg-ce-sm")}<strong class="num">${Number(stats.products || 0)}</strong></div><span>Panels</span></div>
+        <div class="live-stat"><div class="live-stat-top">${uiCe("key", "🔓", "tg-ce-sm")}<strong class="num">${Number(stats.available_keys || 0)}</strong></div><span>Keys Ready</span></div>
+        <div class="live-stat"><div class="live-stat-top">${uiCe("user", "👤", "tg-ce-sm")}<strong class="num">${Number(stats.users || 0)}</strong></div><span>Members</span></div>
       </div>
 
       <div class="section-head">
-        <h2 class="section-label">All Panels</h2>
+        <h2 class="section-label">${uiCe("game", "🎮", "tg-ce-sm")}<span>All Panels</span></h2>
         <button class="section-link" data-action="go-store" type="button">Browse</button>
       </div>
       ${listItems.length ? `<div class="group-card">${listItems.map(productRowHtml).join("")}</div>` : `
@@ -916,11 +923,11 @@
         </div>`}
 
       <div class="section-head">
-        <h2 class="section-label">Quick Access</h2>
+        <h2 class="section-label">${uiCe("sparkle", "✨", "tg-ce-sm")}<span>Quick Access</span></h2>
       </div>
       <div class="group-card anim-item" style="--i:2">
         <button class="list-row" data-action="open-stock" type="button">
-          <div class="row-icon icon-svg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg></div>
+          <div class="row-icon row-icon-emoji">${uiCe("stock", "📦", "tg-ce-lg")}</div>
           <div class="row-main">
             <div class="row-title">Live Stock</div>
             <div class="row-sub">Ready keys &amp; Auto API status</div>
@@ -928,7 +935,7 @@
           ${CHEVRON_SVG}
         </button>
         <button class="list-row" data-action="open-setup" type="button">
-          <div class="row-icon icon-svg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg></div>
+          <div class="row-icon row-icon-emoji">${uiCe("rocket", "🚀", "tg-ce-lg")}</div>
           <div class="row-main">
             <div class="row-title">Setup Guide</div>
             <div class="row-sub">Tutorial video &amp; channel link</div>
@@ -936,7 +943,7 @@
           ${CHEVRON_SVG}
         </button>
         <button class="list-row" data-action="open-downloads" type="button">
-          <div class="row-icon icon-svg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></div>
+          <div class="row-icon row-icon-emoji">${uiCe("disk", "📀", "tg-ce-lg")}</div>
           <div class="row-main">
             <div class="row-title">Downloads &amp; APKs</div>
             <div class="row-sub">Latest panel files</div>
@@ -944,7 +951,7 @@
           ${CHEVRON_SVG}
         </button>
         <button class="list-row" data-action="open-support" type="button">
-          <div class="row-icon icon-svg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></div>
+          <div class="row-icon row-icon-emoji">${uiCe("contact", "📞", "tg-ce-lg")}</div>
           <div class="row-main">
             <div class="row-title">Support</div>
             <div class="row-sub">${esc(b.support_user || "Contact admin")}</div>

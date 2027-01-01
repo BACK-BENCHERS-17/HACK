@@ -99,6 +99,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   position: relative;
   overflow: hidden;
 }
+.tg-ce.tg-ce-xs { width: 16px; height: 16px; font-size: 13px; }
 .tg-ce.tg-ce-sm { width: 1.16em; height: 1.16em; }
 .tg-ce.tg-ce-md { width: 1.44em; height: 1.44em; }
 .tg-ce.tg-ce-lg { width: 30px; height: 30px; }
@@ -454,10 +455,17 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
   text-align: center;
 }
 .live-stat strong {
-  display: block;
+  display: inline-block;
   font-size: 17px;
   font-weight: 700;
   color: var(--text);
+}
+.live-stat-top {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  margin-bottom: 1px;
 }
 .live-stat span {
   font-size: 11.5px;
